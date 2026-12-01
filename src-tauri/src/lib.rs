@@ -6,21 +6,23 @@ mod windows;
 
 use config::{load_config, load_doubao_session, save_config, AppConfig, DoubaoStatus};
 use doubao::{
-    logout_doubao, open_captcha_window, open_login_window, probe_doubao, run_ai_stream,
-    spawn_worker_idle_watchdog, DoubaoRuntime, WorkerChunkMsg,
+    cancel_login_window, logout_doubao, open_captcha_window, open_login_window, probe_doubao,
+    reveal_login_window, run_ai_stream, spawn_worker_idle_watchdog, DoubaoRuntime, QrLoginEvent,
+    WorkerChunkMsg,
 };
 use prompts::resolve_target_language;
 use selection::{
     capture_selection_now, has_accessibility_permission, paste_replacement, start_listener,
-    SelectionControl, SelectionPayload, SelectionSignal,
+    stop_listener, SelectionControl, SelectionPayload, SelectionSignal,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Listener, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use uuid::Uuid;
@@ -31,6 +33,7 @@ pub struct AppState {
     pub selection_ctrl: Arc<SelectionControl>,
     pub last_selection: Mutex<Option<SelectionPayload>>,
     pub result_pinned: AtomicBool,
+    pub is_quitting: AtomicBool,
     pub tray_enabled_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
@@ -41,6 +44,8 @@ pub struct RunActionRequest {
     pub text: String,
     pub target_lang: Option<String>,
     pub followup: Option<String>,
+    pub conversation_id: Option<String>,
+    pub bypass_cache: Option<bool>,
     pub editable: Option<bool>,
 }
 
@@ -56,6 +61,39 @@ pub struct ResultOpenPayload {
 }
 
 // ---------------------------------------------------------------------------
+// Clean App Shutdown (never hangs in background)
+// ---------------------------------------------------------------------------
+
+pub fn quit_pickbar(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.is_quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    // 1. Stop native selection hook immediately
+    stop_listener();
+    state.selection_ctrl.enabled.store(false, Ordering::SeqCst);
+    state.doubao.cancel_current_stream();
+
+    // 2. Destroy all windows cleanly on the main thread
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for label in ["doubao-worker", "doubao-login", "toolbar", "result", "settings"] {
+            if let Some(w) = app_handle.get_webview_window(label) {
+                let _ = w.destroy();
+            }
+        }
+        app_handle.exit(0);
+    });
+
+    // 3. Hard safety net in case WebView2 teardown stalls
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(350));
+        std::process::exit(0);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Tauri IPC Commands
 // ---------------------------------------------------------------------------
 
@@ -65,7 +103,17 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 }
 
 #[tauri::command]
-fn update_config(app: AppHandle, state: State<'_, AppState>, next: AppConfig) -> Result<AppConfig, String> {
+fn get_effective_theme(state: State<'_, AppState>) -> String {
+    let pref = state.config.lock().unwrap().theme.clone();
+    windows::resolve_effective_theme(&pref).to_string()
+}
+
+#[tauri::command]
+fn update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    next: AppConfig,
+) -> Result<AppConfig, String> {
     let old = state.config.lock().unwrap().clone();
     save_config(&app, &next)?;
 
@@ -76,7 +124,6 @@ fn update_config(app: AppHandle, state: State<'_, AppState>, next: AppConfig) ->
         let _ = item.set_checked(next.enabled);
     }
 
-    // Sync autostart when toggled
     if old.auto_launch != next.auto_launch {
         let autolaunch = app.autolaunch();
         if next.auto_launch {
@@ -86,14 +133,19 @@ fn update_config(app: AppHandle, state: State<'_, AppState>, next: AppConfig) ->
         }
     }
 
-    // Re-register global shortcut when modified
     if old.shortcut != next.shortcut {
         let _ = register_manual_shortcut(&app, &old.shortcut, &next.shortcut);
     }
 
     *state.config.lock().unwrap() = next.clone();
     let _ = app.emit("config:changed", &next);
+    windows::apply_theme_to_all_windows(&app, &next.theme);
     Ok(next)
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    quit_pickbar(&app);
 }
 
 #[tauri::command]
@@ -102,13 +154,62 @@ fn get_doubao_status(app: AppHandle, state: State<'_, AppState>) -> DoubaoStatus
 }
 
 #[tauri::command]
-fn open_doubao_login(app: AppHandle, state: State<'_, AppState>, force_fresh: Option<bool>) -> Result<(), String> {
-    open_login_window(&app, state.doubao.clone(), force_fresh.unwrap_or(false))
+async fn open_doubao_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_fresh: Option<bool>,
+) -> Result<(), String> {
+    let rt = state.doubao.clone();
+    let fresh = force_fresh.unwrap_or(false);
+    tokio::task::spawn_blocking(move || open_login_window(&app, rt, fresh, false))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn open_doubao_captcha(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    open_captcha_window(&app, state.doubao.clone())
+async fn start_inline_doubao_qr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_fresh: Option<bool>,
+) -> Result<(), String> {
+    let rt = state.doubao.clone();
+    let fresh = force_fresh.unwrap_or(false);
+    tokio::task::spawn_blocking(move || open_login_window(&app, rt, fresh, true))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reveal_doubao_login(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let rt = state.doubao.clone();
+    tokio::task::spawn_blocking(move || reveal_login_window(&app, rt))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_doubao_login(app: AppHandle, state: State<'_, AppState>) {
+    cancel_login_window(&app, &state.doubao);
+}
+
+#[tauri::command]
+fn doubao_qr_update(app: AppHandle, stage: String, data_url: Option<String>, hint: String) {
+    let _ = app.emit(
+        "doubao:qr-update",
+        QrLoginEvent {
+            stage,
+            data_url,
+            hint,
+        },
+    );
+}
+
+#[tauri::command]
+async fn open_doubao_captcha(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let rt = state.doubao.clone();
+    tokio::task::spawn_blocking(move || open_captcha_window(&app, rt))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -174,6 +275,8 @@ fn trigger_toolbar_action(
     }
 
     let cfg = state.config.lock().unwrap().clone();
+    windows::apply_theme_to_all_windows(&app, &cfg.theme);
+
     let target_lang = resolve_target_language(
         &req.text,
         req.target_lang.as_deref(),
@@ -185,21 +288,21 @@ fn trigger_toolbar_action(
         && target_lang == "zh"
         && prompts::is_single_english_word(&req.text);
 
-    // Position and show the compact Result popover near the selection cursor
-    if let Some(result_win) = app.get_webview_window("result") {
-        let (cx, cy) = state
-            .last_selection
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| (s.x, s.y))
-            .unwrap_or((640, 360));
-        let target_h = if is_word { 320.0 } else { 360.0 };
-        if !result_win.is_visible().unwrap_or(false) {
-            windows::position_near_cursor(&app, &result_win, cx, cy, 460.0, target_h, false);
-        }
-        let _ = result_win.show();
-        let _ = result_win.set_focus();
+    let (cx, cy) = state
+        .last_selection
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| (s.x, s.y))
+        .unwrap_or((640, 360));
+    let target_h = if is_word { 320.0 } else { 360.0 };
+
+    let already_visible = app
+        .get_webview_window("result")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if !already_visible {
+        windows::position_near_cursor(&app, "result", cx, cy, 460.0, target_h, false, true);
     }
 
     let open_payload = ResultOpenPayload {
@@ -215,6 +318,8 @@ fn trigger_toolbar_action(
     let app_clone = app.clone();
     let rt_clone = state.doubao.clone();
     let req_id_clone = request_id.clone();
+    let conv_id = req.conversation_id;
+    let bypass_cache = req.bypass_cache.unwrap_or(false);
     tauri::async_runtime::spawn(async move {
         run_ai_stream(
             app_clone,
@@ -225,6 +330,8 @@ fn trigger_toolbar_action(
             req.text,
             target_lang,
             req.followup,
+            conv_id,
+            bypass_cache,
         )
         .await;
     });
@@ -240,9 +347,12 @@ fn cancel_ai_stream(state: State<'_, AppState>) {
 #[tauri::command]
 fn set_result_pinned(app: AppHandle, state: State<'_, AppState>, pinned: bool) {
     state.result_pinned.store(pinned, Ordering::SeqCst);
-    if let Some(win) = app.get_webview_window("result") {
-        let _ = win.set_always_on_top(true);
-    }
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_handle.get_webview_window("result") {
+            let _ = win.set_always_on_top(true);
+        }
+    });
 }
 
 #[tauri::command]
@@ -264,7 +374,11 @@ fn copy_text(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn replace_selection_text(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<(), String> {
+fn replace_selection_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
     state.doubao.cancel_current_stream();
     windows::hide_toolbar(&app);
     windows::hide_result(&app);
@@ -273,6 +387,8 @@ fn replace_selection_text(app: AppHandle, state: State<'_, AppState>, text: Stri
 
 #[tauri::command]
 fn open_settings(app: AppHandle) {
+    let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
+    windows::apply_theme_to_all_windows(&app, &pref);
     windows::open_settings_window(&app);
 }
 
@@ -300,15 +416,30 @@ fn present_toolbar_for_selection(app: &AppHandle, payload: SelectionPayload) {
     let cfg = state.config.lock().unwrap().clone();
     *state.last_selection.lock().unwrap() = Some(payload.clone());
 
+    windows::apply_theme_to_all_windows(app, &cfg.theme);
+
     let visible_count = cfg.enabled_actions.len().max(1);
-    // Compact single-row pill width sized neatly to enabled actions
-    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 440.0);
+    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 520.0);
     let height = 46.0;
 
     let _ = app.emit("toolbar:selection", &payload);
-    if let Some(toolbar) = app.get_webview_window("toolbar") {
-        windows::position_near_cursor(app, &toolbar, payload.x, payload.y, width, height, true);
-    }
+    windows::position_near_cursor(app, "toolbar", payload.x, payload.y, width, height, true, false);
+}
+
+fn spawn_system_theme_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_resolved = String::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(4));
+        loop {
+            interval.tick().await;
+            let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
+            let resolved = windows::resolve_effective_theme(&pref);
+            if resolved != last_resolved {
+                last_resolved = resolved.to_string();
+                windows::apply_theme_to_all_windows(&app, &pref);
+            }
+        }
+    });
 }
 
 fn register_manual_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(), String> {
@@ -358,7 +489,7 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
     let icon_bytes = include_bytes!("../icons/tray.png");
     let icon = Image::from_bytes(icon_bytes)?;
 
-    TrayIconBuilder::new()
+    TrayIconBuilder::with_id("pickbar-tray")
         .icon(icon)
         .tooltip("轻划 PickBar · 极简 AI 划词助手")
         .menu(&menu)
@@ -380,16 +511,20 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
                 let _ = app.emit("config:changed", &cfg);
             }
             "doubao_login" => {
-                let state = app.state::<AppState>();
-                let _ = open_login_window(app, state.doubao.clone(), false);
+                let app_handle = app.clone();
+                let rt = app.state::<AppState>().doubao.clone();
+                windows::open_settings_window(&app_handle);
+                std::thread::spawn(move || {
+                    let _ = open_login_window(&app_handle, rt, false, true);
+                });
             }
             "open_settings" => {
+                let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
+                windows::apply_theme_to_all_windows(app, &pref);
                 windows::open_settings_window(app);
             }
             "quit" => {
-                let state = app.state::<AppState>();
-                state.doubao.destroy_worker_window(app);
-                app.exit(0);
+                quit_pickbar(app);
             }
             _ => {}
         })
@@ -400,7 +535,10 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
                 ..
             } = event
             {
-                windows::open_settings_window(tray.app_handle());
+                let app = tray.app_handle();
+                let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
+                windows::apply_theme_to_all_windows(app, &pref);
+                windows::open_settings_window(app);
             }
         })
         .build(app)?;
@@ -412,6 +550,8 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
+            windows::apply_theme_to_all_windows(app, &pref);
             windows::open_settings_window(app);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -437,24 +577,37 @@ pub fn run() {
                 selection_ctrl: selection_ctrl.clone(),
                 last_selection: Mutex::new(None),
                 result_pinned: AtomicBool::new(false),
+                is_quitting: AtomicBool::new(false),
                 tray_enabled_item: Mutex::new(None),
             });
 
-            // Keep settings window alive in tray when user clicks X
+            // Hide settings to tray on X click, EXCEPT when the app is actually quitting!
             if let Some(settings_win) = app.get_webview_window("settings") {
                 let w = settings_win.clone();
+                let h = handle.clone();
                 settings_win.on_window_event(move |ev| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
-                        api.prevent_close();
-                        let _ = w.hide();
+                        if !h.state::<AppState>().is_quitting.load(Ordering::SeqCst) {
+                            api.prevent_close();
+                            // Destroy any hidden inline QR login webview when user closes settings
+                            if let Some(lw) = h.get_webview_window("doubao-login") {
+                                if !lw.is_visible().unwrap_or(true) {
+                                    cancel_login_window(&h, &h.state::<AppState>().doubao);
+                                }
+                            }
+                            let _ = w.hide();
+                        }
                     }
                 });
             }
 
-            // Configure toolbar as non-activating overlay on Windows
             if let Some(toolbar_win) = app.get_webview_window("toolbar") {
                 windows::configure_no_activate_window(&toolbar_win);
             }
+
+            // Apply true OS dark/light theme immediately to all windows & start watcher
+            windows::apply_theme_to_all_windows(&handle, &cfg.theme);
+            spawn_system_theme_watcher(handle.clone());
 
             // Setup tray icon & menu
             setup_tray(&handle, cfg.enabled)?;
@@ -463,7 +616,39 @@ pub fn run() {
             let _ = register_manual_shortcut(&handle, "", &cfg.shortcut);
 
             // Start idle watchdog for on-demand signing worker (auto-destroys after 90s idle)
-            spawn_worker_idle_watchdog(handle.clone(), doubao_rt);
+            spawn_worker_idle_watchdog(handle.clone(), doubao_rt.clone());
+
+            // Listen to internal events emitted via plugin:event|emit from temporary doubao-login / doubao-worker windows
+            let h_meta = handle.clone();
+            let rt_meta = doubao_rt.clone();
+            handle.listen("doubao:internal-meta", move |ev| {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
+                    rt_meta.update_meta(
+                        &h_meta,
+                        v.get("deviceId").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                        v.get("webId").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                        v.get("fp").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                    );
+                }
+            });
+
+            let rt_chunk = doubao_rt.clone();
+            handle.listen("doubao:internal-worker-chunk", move |ev| {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.payload()) {
+                    if let Some(req_id) = v.get("requestId").and_then(|x| x.as_str()) {
+                        rt_chunk.push_worker_chunk(
+                            req_id,
+                            WorkerChunkMsg {
+                                event: v.get("event").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                data: v.get("data").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                done: v.get("done").and_then(|x| x.as_bool()).unwrap_or(false),
+                                error: v.get("error").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                                http_status: v.get("httpStatus").and_then(|x| x.as_u64()).map(|n| n as u16),
+                            },
+                        );
+                    }
+                }
+            });
 
             // Start cross-platform global text selection listener
             let app_for_sel = handle.clone();
@@ -494,9 +679,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_effective_theme,
             update_config,
+            quit_app,
             get_doubao_status,
             open_doubao_login,
+            start_inline_doubao_qr,
+            reveal_doubao_login,
+            cancel_doubao_login,
+            doubao_qr_update,
             open_doubao_captcha,
             logout_doubao_account,
             destroy_doubao_worker,

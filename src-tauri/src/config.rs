@@ -81,6 +81,7 @@ impl Default for AppConfig {
                 "translate".to_string(),
                 "explain".to_string(),
                 "summarize".to_string(),
+                "search".to_string(),
                 "polish".to_string(),
                 "copy".to_string(),
             ],
@@ -182,10 +183,23 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
         return AppConfig::default();
     };
     let path = dir.join("config.json");
-    fs::read_to_string(path)
+    let mut cfg = fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    // Seamlessly migrate untouched v0.1.0 5-action default list to include search & speak
+    let legacy_default = ["translate", "explain", "summarize", "polish", "copy"];
+    if cfg.enabled_actions.len() == legacy_default.len()
+        && cfg
+            .enabled_actions
+            .iter()
+            .zip(legacy_default.iter())
+            .all(|(a, b)| a == b)
+    {
+        cfg.enabled_actions = AppConfig::default().enabled_actions;
+    }
+    cfg
 }
 
 pub fn save_config(app: &AppHandle, cfg: &AppConfig) -> Result<(), String> {

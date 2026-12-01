@@ -1,12 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "doubao-bridge",
-  "description": "Minimal isolated bridge for temporary Doubao login & on-demand signing worker windows",
+  "description": "Minimal isolated event bridge for temporary Doubao login & on-demand signing worker windows",
   "windows": ["doubao-login", "doubao-worker"],
   "remote": {
-    "urls": ["https://www.doubao.com/*"]
+    "urls": ["https://www.doubao.com/*", "https://www.doubao.com"]
   },
   "permissions": [
-    "core:default"
+    "core:event:allow-emit"
   ]
 }

@@ -1,27 +1,29 @@
 import { useEffect, useMemo, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { AlignLeft, Copy, Languages, Lightbulb, Sparkles, X } from 'lucide-react'
-import { ALL_ACTIONS, AppConfig, SelectionPayload, applyTheme } from '../types'
+import { AlignLeft, Copy, Languages, Lightbulb, Search, Sparkles, Volume2, X } from 'lucide-react'
+import { speakText, stopSpeaking } from '../lib/speech'
+import { ALL_ACTIONS, AppConfig, SelectionPayload, applyResolvedTheme } from '../types'
 
 const ACTION_ICON: Record<string, JSX.Element> = {
   translate: <Languages size={14} />,
   explain: <Lightbulb size={14} />,
   summarize: <AlignLeft size={14} />,
+  search: <Search size={14} />,
   polish: <Sparkles size={14} />,
+  speak: <Volume2 size={14} />,
   copy: <Copy size={14} />
 }
 
 export function ToolbarView() {
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [selection, setSelection] = useState<SelectionPayload | null>(null)
+  const [speaking, setSpeaking] = useState(false)
 
   useEffect(() => {
     document.body.className = 'view-transparent'
-    invoke<AppConfig>('get_config').then((cfg) => {
-      setConfig(cfg)
-      applyTheme(cfg.theme)
-    })
+    invoke<AppConfig>('get_config').then(setConfig)
+    invoke<string>('get_effective_theme').then(applyResolvedTheme)
     invoke<SelectionPayload | null>('get_latest_selection').then((sel) => {
       if (sel) setSelection(sel)
     })
@@ -31,7 +33,9 @@ export function ToolbarView() {
     })
     const unCfg = listen<AppConfig>('config:changed', (ev) => {
       setConfig(ev.payload)
-      applyTheme(ev.payload.theme)
+    })
+    const unTheme = listen<string>('theme:resolved', (ev) => {
+      applyResolvedTheme(ev.payload)
     })
 
     const onKey = (e: KeyboardEvent) => {
@@ -44,6 +48,7 @@ export function ToolbarView() {
     return () => {
       unSel.then((f) => f())
       unCfg.then((f) => f())
+      unTheme.then((f) => f())
       window.removeEventListener('keydown', onKey)
     }
   }, [])
@@ -68,6 +73,18 @@ export function ToolbarView() {
 
   const handleAction = async (actionId: string) => {
     if (!selection?.text) return
+    if (actionId === 'speak') {
+      if (speaking) {
+        stopSpeaking()
+        setSpeaking(false)
+      } else {
+        speakText(selection.text, {
+          onStart: () => setSpeaking(true),
+          onEnd: () => setSpeaking(false)
+        })
+      }
+      return
+    }
     await invoke('trigger_toolbar_action', {
       req: {
         action: actionId,

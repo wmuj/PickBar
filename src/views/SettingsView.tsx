@@ -5,12 +5,17 @@ import {
   Activity,
   CheckCircle2,
   Cpu,
+  ExternalLink,
   KeyRound,
+  Loader2,
   LogOut,
+  Power,
   QrCode,
+  RefreshCw,
   Sliders,
   Sparkles,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react'
 import {
   ALL_ACTIONS,
@@ -18,8 +23,9 @@ import {
   DoubaoStatus,
   DoubaoTransport,
   PlatformInfo,
+  QrLoginEvent,
   TARGET_LANGUAGES,
-  applyTheme
+  applyResolvedTheme
 } from '../types'
 
 const OPENAI_PRESETS = [
@@ -52,34 +58,45 @@ export function SettingsView() {
   const [probing, setProbing] = useState(false)
   const [probeResult, setProbeResult] = useState<{ ok: boolean; msg: string } | null>(null)
   const [savingMsg, setSavingMsg] = useState('')
+  const [qrState, setQrState] = useState<QrLoginEvent>({ stage: 'idle', dataUrl: null, hint: '' })
 
   useEffect(() => {
     document.body.className = 'view-settings'
 
-    invoke<AppConfig>('get_config').then((cfg) => {
-      setConfig(cfg)
-      applyTheme(cfg.theme)
-    })
+    invoke<AppConfig>('get_config').then(setConfig)
+    invoke<string>('get_effective_theme').then(applyResolvedTheme)
     invoke<DoubaoStatus>('get_doubao_status').then(setDoubao)
     invoke<PlatformInfo>('get_platform_info').then(setPlatform)
 
     const unCfg = listen<AppConfig>('config:changed', (ev) => {
       setConfig(ev.payload)
-      applyTheme(ev.payload.theme)
+    })
+    const unTheme = listen<string>('theme:resolved', (ev) => {
+      applyResolvedTheme(ev.payload)
     })
     const unDb = listen<DoubaoStatus>('doubao:status-changed', (ev) => {
       setDoubao(ev.payload)
     })
+    const unQr = listen<QrLoginEvent>('doubao:qr-update', (ev) => {
+      setQrState(ev.payload)
+      if (ev.payload.stage === 'success') {
+        setProbeResult({ ok: true, msg: ev.payload.hint })
+        setTimeout(() => {
+          setQrState({ stage: 'idle', dataUrl: null, hint: '' })
+        }, 1200)
+      }
+    })
 
     return () => {
       unCfg.then((f) => f())
+      unTheme.then((f) => f())
       unDb.then((f) => f())
+      unQr.then((f) => f())
     }
   }, [])
 
   const patchConfig = async (next: AppConfig) => {
     setConfig(next)
-    applyTheme(next.theme)
     try {
       const saved = await invoke<AppConfig>('update_config', { next })
       setConfig(saved)
@@ -133,7 +150,18 @@ export function SettingsView() {
             <div className="brand-sub">超轻量跨平台 AI 划词工具栏 · 扫码即销毁，0 后台浏览器常驻</div>
           </div>
         </div>
-        {savingMsg && <span className="pill-badge ok">{savingMsg}</span>}
+        <div className="btn-row" style={{ alignItems: 'center' }}>
+          {savingMsg && <span className="pill-badge ok">{savingMsg}</span>}
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            onClick={() => void invoke('quit_app')}
+            title="彻底退出轻划 PickBar 后台进程"
+          >
+            <Power size={13} />
+            退出程序
+          </button>
+        </div>
       </header>
 
       <main className="settings-scroll">
@@ -192,7 +220,7 @@ export function SettingsView() {
                   </>
                 ) : (
                   <>
-                    点击下方按钮弹出官方豆包登录页，用手机豆包扫码。登录成功后窗口会<strong>立即自动销毁</strong>，平时不驻留任何浏览器进程。
+                    点击下方按钮即可在当前页面直接展开豆包官方二维码扫码登录。登录成功后临时通道会<strong>立即自动销毁</strong>，平时不驻留任何浏览器进程。
                   </>
                 )}
               </div>
@@ -201,11 +229,30 @@ export function SettingsView() {
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => void invoke('open_doubao_login', { forceFresh: false })}
+                  onClick={() => {
+                    setProbeResult(null)
+                    if (doubao?.loggedIn) {
+                      void invoke('open_doubao_login', { forceFresh: false })
+                    } else {
+                      setQrState({ stage: 'loading', dataUrl: null, hint: '正在获取官方豆包二维码…' })
+                      void invoke('start_inline_doubao_qr', { forceFresh: false })
+                    }
+                  }}
                 >
                   <QrCode size={14} />
                   {doubao?.loggedIn ? '打开豆包验证 / 刷新' : '扫码登录豆包'}
                 </button>
+
+                {!doubao?.loggedIn && qrState.stage === 'idle' && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void invoke('open_doubao_login', { forceFresh: false })}
+                  >
+                    <ExternalLink size={13} />
+                    网页 / 手机号登录
+                  </button>
+                )}
 
                 {doubao?.loggedIn && (
                   <>
@@ -239,6 +286,63 @@ export function SettingsView() {
                   </>
                 )}
               </div>
+
+              {qrState.stage !== 'idle' && !doubao?.loggedIn && (
+                <div className="qr-inline-panel">
+                  <div className="qr-frame">
+                    {qrState.dataUrl ? (
+                      <img src={qrState.dataUrl} alt="豆包扫码登录二维码" />
+                    ) : (
+                      <div className="qr-loading-placeholder">
+                        <Loader2 size={22} className="spin" />
+                        <span>加载二维码中…</span>
+                      </div>
+                    )}
+                    {qrState.stage === 'scanned' && (
+                      <div className="qr-scanned-mask">
+                        <CheckCircle2 size={26} />
+                        <span>已扫码，请确认</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="qr-side">
+                    <div className="qr-title">使用豆包 / 飞书 App 扫码</div>
+                    <div className={`qr-hint ${qrState.stage === 'scanned' || qrState.stage === 'success' ? 'ok' : ''}`}>
+                      {qrState.hint || '请打开手机豆包或飞书 App 扫描左侧二维码'}
+                    </div>
+                    <div className="btn-row" style={{ marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setQrState({ stage: 'loading', dataUrl: null, hint: '正在刷新二维码…' })
+                          void invoke('start_inline_doubao_qr', { forceFresh: false })
+                        }}
+                      >
+                        <RefreshCw size={12} />
+                        刷新
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void invoke('reveal_doubao_login')}
+                      >
+                        <ExternalLink size={12} />
+                        改用网页 / 手机号
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void invoke('cancel_doubao_login')}
+                      >
+                        <X size={12} />
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {probeResult && (
                 <div className={`probe-msg ${probeResult.ok ? 'ok' : 'err'}`}>{probeResult.msg}</div>

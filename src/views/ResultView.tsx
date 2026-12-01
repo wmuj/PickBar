@@ -14,27 +14,31 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  Volume2,
+  VolumeX,
   X
 } from 'lucide-react'
 import { SimpleMarkdown } from '../lib/markdown'
+import { speakText, stopSpeaking } from '../lib/speech'
 import {
-  AppConfig,
   ResultOpenPayload,
   StreamEventPayload,
   TARGET_LANGUAGES,
-  applyTheme
+  applyResolvedTheme
 } from '../types'
 
 const RESULT_TABS = [
   { id: 'translate', label: '翻译' },
   { id: 'explain', label: '解释' },
   { id: 'summarize', label: '总结' },
+  { id: 'search', label: '搜索' },
   { id: 'polish', label: '润色' }
 ]
 
 const CHANNEL_LABEL: Record<string, string> = {
-  doubao_http: '豆包纯 HTTP · 0 后台浏览器',
+  doubao_http: '豆包直连流式 · 0 后台浏览器',
   doubao_webview: '豆包按需通道 · 闲置 90s 释放',
+  cache: '本地热词缓存 · 0ms 秒出',
   openai: '自定义 OpenAI API',
   doubao: '豆包账号'
 }
@@ -45,6 +49,8 @@ export function ResultView() {
   const [statusHint, setStatusHint] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [channel, setChannel] = useState('')
+  const [conversationId, setConversationId] = useState<string | null>(null)
+  const [speakingTarget, setSpeakingTarget] = useState<'source' | 'result' | null>(null)
   const [errorInfo, setErrorInfo] = useState<{ code: string; message: string } | null>(null)
   const [pinned, setPinned] = useState(false)
   const [sourceExpanded, setSourceExpanded] = useState(false)
@@ -56,11 +62,13 @@ export function ResultView() {
 
   useEffect(() => {
     document.body.className = 'view-transparent'
-    invoke<AppConfig>('get_config').then((cfg) => applyTheme(cfg.theme))
+    invoke<string>('get_effective_theme').then(applyResolvedTheme)
 
-    const unCfg = listen<AppConfig>('config:changed', (ev) => applyTheme(ev.payload.theme))
+    const unTheme = listen<string>('theme:resolved', (ev) => applyResolvedTheme(ev.payload))
     const unOpen = listen<ResultOpenPayload>('result:open', (ev) => {
       activeReqRef.current = ev.payload.requestId
+      stopSpeaking()
+      setSpeakingTarget(null)
       setSession(ev.payload)
       setContent('')
       setStatusHint('')
@@ -86,6 +94,7 @@ export function ResultView() {
       } else if (p.kind === 'done') {
         setStreaming(false)
         setStatusHint('')
+        if (p.conversationId) setConversationId(p.conversationId)
       } else if (p.kind === 'error') {
         setStreaming(false)
         setStatusHint('')
@@ -98,13 +107,15 @@ export function ResultView() {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        stopSpeaking()
+        setSpeakingTarget(null)
         void invoke('hide_result_window')
       }
     }
     window.addEventListener('keydown', onKey)
 
     return () => {
-      unCfg.then((f) => f())
+      unTheme.then((f) => f())
       unOpen.then((f) => f())
       unStream.then((f) => f())
       window.removeEventListener('keydown', onKey)
@@ -117,16 +128,39 @@ export function ResultView() {
     }
   }, [content, streaming])
 
-  const rerun = async (overrides?: { action?: string; targetLang?: string; followup?: string }) => {
+  const rerun = async (overrides?: {
+    action?: string
+    targetLang?: string
+    followup?: string
+    bypassCache?: boolean
+  }) => {
     if (!session) return
+    const isFollowup = Boolean(overrides?.followup)
+    if (!isFollowup) {
+      setConversationId(null)
+    }
     await invoke('trigger_toolbar_action', {
       req: {
         action: overrides?.action ?? session.action,
         text: session.text,
         targetLang: overrides?.targetLang ?? session.targetLang,
         followup: overrides?.followup,
+        conversationId: isFollowup ? conversationId : null,
+        bypassCache: overrides?.bypassCache ?? false,
         editable: session.editable
       }
+    })
+  }
+
+  const toggleSpeak = (target: 'source' | 'result', text: string) => {
+    if (speakingTarget === target) {
+      stopSpeaking()
+      setSpeakingTarget(null)
+      return
+    }
+    speakText(text, {
+      onStart: () => setSpeakingTarget(target),
+      onEnd: () => setSpeakingTarget((prev) => (prev === target ? null : prev))
     })
   }
 
@@ -201,7 +235,11 @@ export function ResultView() {
             <button
               type="button"
               className="icon-btn"
-              onClick={() => void invoke('hide_result_window')}
+              onClick={() => {
+                stopSpeaking()
+                setSpeakingTarget(null)
+                void invoke('hide_result_window')
+              }}
               title="关闭 (Esc)"
             >
               <X size={15} />
@@ -209,15 +247,39 @@ export function ResultView() {
           </div>
         </div>
 
-        {/* Collapsible source text bar */}
+        {/* Collapsible source text bar with inline speaker button right next to the word/text */}
         {session?.text && (
-          <div
-            className={`source-strip ${sourceExpanded ? 'expanded' : ''}`}
-            onClick={() => setSourceExpanded((v) => !v)}
-            title="点击展开或折叠原文"
-          >
-            <span className="source-text">{session.text}</span>
-            {sourceExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          <div className={`source-strip ${sourceExpanded ? 'expanded' : ''}`}>
+            <span
+              className="source-text"
+              onClick={() => setSourceExpanded((v) => !v)}
+              title="点击展开或折叠原文"
+            >
+              {session.text}
+            </span>
+            <div className="source-actions">
+              <button
+                type="button"
+                className={`icon-btn ${speakingTarget === 'source' ? 'active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  toggleSpeak('source', session.text)
+                }}
+                title={speakingTarget === 'source' ? '停止朗读' : '朗读原文 / 单词发音'}
+              >
+                {speakingTarget === 'source' ? <VolumeX size={14} /> : <Volume2 size={14} />}
+              </button>
+              {session.text.length > 34 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => setSourceExpanded((v) => !v)}
+                  title={sourceExpanded ? '折叠原文' : '展开原文'}
+                >
+                  {sourceExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -235,7 +297,10 @@ export function ResultView() {
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    onClick={() => void invoke('open_doubao_login', { forceFresh: errorInfo.code === 'auth_expired' })}
+                    onClick={() => {
+                      void invoke('open_settings')
+                      void invoke('start_inline_doubao_qr', { forceFresh: errorInfo.code === 'auth_expired' })
+                    }}
                   >
                     <QrCode size={13} />
                     扫码登录豆包
@@ -307,8 +372,17 @@ export function ResultView() {
             <div className="footer-btns">
               <button
                 type="button"
+                className={`icon-btn ${speakingTarget === 'result' ? 'active' : ''}`}
+                onClick={() => toggleSpeak('result', content)}
+                disabled={!content.trim()}
+                title={speakingTarget === 'result' ? '停止朗读译文' : '朗读结果'}
+              >
+                {speakingTarget === 'result' ? <VolumeX size={13} /> : <Volume2 size={13} />}
+              </button>
+              <button
+                type="button"
                 className="btn btn-sm"
-                onClick={() => void rerun()}
+                onClick={() => void rerun({ bypassCache: true })}
                 disabled={streaming}
                 title="重新生成"
               >

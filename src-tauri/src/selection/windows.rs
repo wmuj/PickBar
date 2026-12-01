@@ -1,16 +1,18 @@
 use crate::selection::{normalize_selected_text, SelectionControl, SelectionPayload, SelectionSignal};
 use once_cell::sync::OnceCell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
@@ -22,24 +24,32 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, SetForegroundWindow, SetWindowsHookExW, WindowFromPoint, GA_ROOT,
-    HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN,
+    CallNextHookEx, GetAncestor, GetClassNameW, GetCursorInfo, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, LoadCursorW, PostThreadMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, CURSORINFO,
+    GA_ROOT, HHOOK, HTCLIENT, IDC_IBEAM, MSG, MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCHITTEST, WM_QUIT, WM_RBUTTONDOWN,
 };
-use std::sync::atomic::AtomicIsize;
 
-static LAST_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-
-enum HookAction {
-    SelectionCandidate { x: i32, y: i32 },
-    OutsideClick,
+#[derive(Clone, Copy)]
+struct CandidateEvent {
+    down_x: i32,
+    down_y: i32,
+    up_x: i32,
+    up_y: i32,
+    is_double_click: bool,
+    gen_id: u64,
 }
 
-static HOOK_TX: OnceCell<mpsc::Sender<HookAction>> = OnceCell::new();
+static CANDIDATE_TX: OnceCell<mpsc::Sender<CandidateEvent>> = OnceCell::new();
+static OUTSIDE_TX: OnceCell<mpsc::Sender<()>> = OnceCell::new();
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static LAST_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+static EVENT_GEN: AtomicU64 = AtomicU64::new(0);
 
 struct MouseTrack {
     down_pos: Option<(i32, i32)>,
+    down_time: Option<Instant>,
     down_in_self: bool,
     last_up_pos: Option<(i32, i32)>,
     last_up_time: Option<Instant>,
@@ -54,12 +64,53 @@ fn is_point_in_own_process(x: i32, y: i32) -> bool {
         if hwnd.0.is_null() {
             return false;
         }
-        // WebView2 child render windows belong to msedgewebview2.exe; walk up to the top-level host HWND.
+        // WebView2 child render HWNDs belong to msedgewebview2.exe; walk up to the host root HWND.
         let root = GetAncestor(hwnd, GA_ROOT);
         let check = if root.0.is_null() { hwnd } else { root };
         let mut pid = 0u32;
         GetWindowThreadProcessId(check, Some(&mut pid));
         pid == GetCurrentProcessId()
+    }
+}
+
+fn is_ibeam_cursor() -> bool {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err() {
+            return false;
+        }
+        let Ok(ibeam) = LoadCursorW(None, IDC_IBEAM) else {
+            return false;
+        };
+        ci.hCursor == ibeam
+    }
+}
+
+fn is_point_in_client_area(x: i32, y: i32) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let lparam = LPARAM(((y & 0xFFFF) << 16 | (x & 0xFFFF)) as isize);
+        let mut res: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            lparam,
+            SMTO_ABORTIFHUNG,
+            25,
+            Some(&mut res),
+        );
+        if ok.0 == 0 {
+            // If window didn't respond within 25ms, treat as client so we don't block
+            return true;
+        }
+        res as u32 == HTCLIENT
     }
 }
 
@@ -77,31 +128,40 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                         let in_self = is_point_in_own_process(x, y);
                         st.down_in_self = in_self;
                         st.down_pos = Some((x, y));
+                        st.down_time = Some(Instant::now());
                         if !in_self {
-                            if let Some(tx) = HOOK_TX.get() {
-                                let _ = tx.send(HookAction::OutsideClick);
+                            EVENT_GEN.fetch_add(1, Ordering::SeqCst);
+                            if let Some(tx) = OUTSIDE_TX.get() {
+                                let _ = tx.send(());
                             }
                         }
                     }
                     WM_LBUTTONUP => {
                         let was_in_self = st.down_in_self;
                         let down = st.down_pos.take();
+                        let down_time = st.down_time.take();
                         st.down_in_self = false;
 
                         if !was_in_self && !is_point_in_own_process(x, y) {
                             let now = Instant::now();
+                            let held_ms = down_time
+                                .map(|t| now.duration_since(t).as_millis() as u64)
+                                .unwrap_or(0);
+
+                            // Require deliberate drag (>= 16px AND >= 70ms hold) to prevent click-jitter popups
                             let is_drag = down
                                 .map(|(dx, dy)| {
                                     let dist_sq = ((x - dx) as i64).pow(2) + ((y - dy) as i64).pow(2);
-                                    dist_sq >= 64 // >= 8px
+                                    dist_sq >= 256 && held_ms >= 70
                                 })
                                 .unwrap_or(false);
 
+                            // Require tight double-click (<= 420ms & <= 5px)
                             let is_dbl = match (st.last_up_pos, st.last_up_time) {
                                 (Some((px, py)), Some(pt)) => {
                                     let dt = now.duration_since(pt).as_millis() as u64;
                                     let dist_sq = ((x - px) as i64).pow(2) + ((y - py) as i64).pow(2);
-                                    dt <= st.double_click_ms && dist_sq <= 36
+                                    dt <= st.double_click_ms.min(420) && dist_sq <= 25
                                 }
                                 _ => false,
                             };
@@ -110,16 +170,26 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                             st.last_up_time = Some(now);
 
                             if is_drag || is_dbl {
-                                if let Some(tx) = HOOK_TX.get() {
-                                    let _ = tx.send(HookAction::SelectionCandidate { x, y });
+                                let (dx, dy) = down.unwrap_or((x, y));
+                                let gen_id = EVENT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                                if let Some(tx) = CANDIDATE_TX.get() {
+                                    let _ = tx.send(CandidateEvent {
+                                        down_x: dx,
+                                        down_y: dy,
+                                        up_x: x,
+                                        up_y: y,
+                                        is_double_click: is_dbl && !is_drag,
+                                        gen_id,
+                                    });
                                 }
                             }
                         }
                     }
                     WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
                         if !is_point_in_own_process(x, y) {
-                            if let Some(tx) = HOOK_TX.get() {
-                                let _ = tx.send(HookAction::OutsideClick);
+                            EVENT_GEN.fetch_add(1, Ordering::SeqCst);
+                            if let Some(tx) = OUTSIDE_TX.get() {
+                                let _ = tx.send(());
                             }
                         }
                     }
@@ -135,30 +205,46 @@ pub fn start_listener(
     control: Arc<SelectionControl>,
     on_signal: Arc<dyn Fn(SelectionSignal) + Send + Sync + 'static>,
 ) {
-    let (tx, rx) = mpsc::channel::<HookAction>();
-    if HOOK_TX.set(tx).is_err() {
+    let (cand_tx, cand_rx) = mpsc::channel::<CandidateEvent>();
+    let (out_tx, out_rx) = mpsc::channel::<()>();
+    if CANDIDATE_TX.set(cand_tx).is_err() || OUTSIDE_TX.set(out_tx).is_err() {
         return;
     }
 
-    let dbl_ms = unsafe { GetDoubleClickTime().max(300) as u64 };
+    let dbl_ms = unsafe { GetDoubleClickTime().clamp(250, 420) as u64 };
     let _ = MOUSE_STATE.set(std::sync::Mutex::new(MouseTrack {
         down_pos: None,
+        down_time: None,
         down_in_self: false,
         last_up_pos: None,
         last_up_time: None,
         double_click_ms: dbl_ms,
     }));
 
-    // Thread 1: Low-level mouse hook message pump (never blocks cursor)
+    // Dedicated zero-lag fast thread for immediate OutsideClick dismissal
+    let on_outside = on_signal.clone();
+    thread::Builder::new()
+        .name("pickbar-outside-dismiss".to_string())
+        .spawn(move || {
+            while out_rx.recv().is_ok() {
+                while out_rx.try_recv().is_ok() {}
+                on_outside(SelectionSignal::OutsideClick);
+            }
+        })
+        .ok();
+
+    // Thread 1: Low-level mouse hook message pump (cleanly unhooked on stop_listener)
     thread::Builder::new()
         .name("pickbar-mouse-hook".to_string())
         .spawn(|| unsafe {
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0);
-            if hook.is_err() {
+            HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+            let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) else {
                 return;
-            }
+            };
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         })
         .ok();
 
@@ -172,50 +258,55 @@ pub fn start_listener(
             let uia: Option<IUIAutomation> =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
 
-            while let Ok(action) = rx.recv() {
-                match action {
-                    HookAction::OutsideClick => {
-                        on_signal(SelectionSignal::OutsideClick);
-                    }
-                    HookAction::SelectionCandidate { x, y } => {
-                        if !control.enabled.load(Ordering::SeqCst) {
-                            continue;
-                        }
-                        // Drain bursty queued events so we only process the latest mouse-up
-                        let mut final_x = x;
-                        let mut final_y = y;
-                        let mut cancelled = false;
-                        while let Ok(next) = rx.try_recv() {
-                            match next {
-                                HookAction::SelectionCandidate { x: nx, y: ny } => {
-                                    final_x = nx;
-                                    final_y = ny;
-                                }
-                                HookAction::OutsideClick => {
-                                    cancelled = true;
-                                }
-                            }
-                        }
-                        if cancelled {
-                            continue;
-                        }
+            while let Ok(mut ev) = cand_rx.recv() {
+                if !control.enabled.load(Ordering::SeqCst) {
+                    continue;
+                }
+                while let Ok(newer) = cand_rx.try_recv() {
+                    ev = newer;
+                }
 
-                        // Give target application 45ms to finalize text selection
-                        thread::sleep(Duration::from_millis(45));
+                // Double-click only counts as word-selection when hovering text (I-beam cursor)
+                if ev.is_double_click && !is_ibeam_cursor() {
+                    continue;
+                }
 
-                        if let Some(payload) = read_foreground_selection(
-                            uia.as_ref(),
-                            final_x,
-                            final_y,
-                            &control.excluded_apps.lock().unwrap(),
-                        ) {
-                            on_signal(SelectionSignal::Selected(payload));
-                        }
+                // Ignore drags on window titlebars, resize borders, or scrollbars
+                if !is_point_in_client_area(ev.down_x, ev.down_y) {
+                    continue;
+                }
+
+                // Wait briefly for target app to finalize selection
+                thread::sleep(Duration::from_millis(55));
+
+                // If user clicked/scrolled again while waiting, abort immediately!
+                if EVENT_GEN.load(Ordering::SeqCst) != ev.gen_id {
+                    continue;
+                }
+
+                if let Some(payload) = read_foreground_selection(
+                    uia.as_ref(),
+                    ev.up_x,
+                    ev.up_y,
+                    &control.excluded_apps.lock().unwrap(),
+                ) {
+                    // Re-check generation after slow clipboard/UIA read so stale popups never appear
+                    if EVENT_GEN.load(Ordering::SeqCst) == ev.gen_id {
+                        on_signal(SelectionSignal::Selected(payload));
                     }
                 }
             }
         })
         .ok();
+}
+
+pub fn stop_listener() {
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 pub fn capture_selection_now() -> Option<SelectionPayload> {
@@ -362,7 +453,8 @@ fn is_modifier_down() -> bool {
             VK_LSHIFT,
             VK_RSHIFT,
         ];
-        keys.iter().any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0)
+        keys.iter()
+            .any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0)
     }
 }
 
@@ -423,7 +515,6 @@ fn send_ctrl_chord(vk: VIRTUAL_KEY) {
 }
 
 fn try_read_via_ctrl_c() -> Option<String> {
-    // Wait briefly if user still holds Alt/Shift/Ctrl (e.g., triggered from hotkey)
     for _ in 0..8 {
         if !is_modifier_down() {
             break;
@@ -455,7 +546,6 @@ fn try_read_via_ctrl_c() -> Option<String> {
 
     let captured = clipboard.get_text().ok();
 
-    // Immediately restore original clipboard text so user never loses what they copied
     if let Some(old) = prev_text {
         let _ = clipboard.set_text(old);
     }

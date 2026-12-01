@@ -69,7 +69,9 @@ pub fn target_language_label(code: &str) -> &'static str {
 pub struct BuiltPrompt {
     pub system: String,
     pub user: String,
-    /// When true on Doubao, also attaches the captured native `chat_ability` hint.
+    /// Concise native command used with Doubao `chat_ability` (e.g. "翻译为中文（简体）", "解释", "总结").
+    pub native_cmd: Option<String>,
+    /// When set on Doubao, attaches the captured native `chat_ability` hint for fastest streaming.
     pub ability_type: Option<i32>,
     pub ability_param: Option<String>,
     pub reference_text: Option<String>,
@@ -88,6 +90,7 @@ pub fn build_action_prompt(
         return BuiltPrompt {
             system: "你是轻划 AI 助手，回答简洁、准确、重点清晰。".to_string(),
             user: format!("针对以下文本：\n「{}」\n\n用户追问：{}", trimmed, q),
+            native_cmd: None,
             ability_type: None,
             ability_param: None,
             reference_text: None,
@@ -97,6 +100,7 @@ pub fn build_action_prompt(
     match action {
         "translate" => {
             let lang_name = target_language_label(target_lang);
+            let native_translate_cmd = format!("翻译为{}", lang_name);
             if target_lang == "zh" && is_single_english_word(trimmed) {
                 BuiltPrompt {
                     system: "你是专业双语词典助手，输出结构紧凑、准确，不写多余客套。".to_string(),
@@ -108,6 +112,7 @@ pub fn build_action_prompt(
 - **例句**：1句简短地道英文例句 + 中文译文",
                         trimmed, trimmed
                     ),
+                    native_cmd: Some(native_translate_cmd),
                     ability_type: Some(101),
                     ability_param: Some(
                         json!({
@@ -129,6 +134,7 @@ pub fn build_action_prompt(
                         lang_name
                     ),
                     user: format!("翻译为{}：\n{}", lang_name, trimmed),
+                    native_cmd: Some(native_translate_cmd),
                     ability_type: Some(101),
                     ability_param: Some(
                         json!({
@@ -148,6 +154,7 @@ pub fn build_action_prompt(
         "explain" => BuiltPrompt {
             system: "你是精准高效的知识解释助手。用清晰通俗的中文解释概念、术语、代码或句子的核心含义，条目简明，避免啰嗦。".to_string(),
             user: format!("请简明解释以下内容的核心含义与背景：\n{}", trimmed),
+            native_cmd: Some("解释".to_string()),
             ability_type: Some(103),
             ability_param: Some(
                 json!({
@@ -162,6 +169,7 @@ pub fn build_action_prompt(
         "summarize" => BuiltPrompt {
             system: "你是精炼的文本总结助手。用 2~5 条简短要点提炼核心信息，保留关键结论与数据，不废话。".to_string(),
             user: format!("请提炼以下内容的核心要点：\n{}", trimmed),
+            native_cmd: Some("总结".to_string()),
             ability_type: Some(107),
             ability_param: Some(
                 json!({
@@ -174,9 +182,25 @@ pub fn build_action_prompt(
             ),
             reference_text: Some(trimmed.to_string()),
         },
+        "search" => BuiltPrompt {
+            system: "你是高效的 AI 搜索与知识检索助手。直接围绕用户选中的关键词或问题，给出最新、准确、条理清晰的要点解答。".to_string(),
+            user: format!("搜索并简明解答：\n{}", trimmed),
+            native_cmd: Some("搜索一下".to_string()),
+            ability_type: Some(4),
+            ability_param: Some(
+                json!({
+                    "scene_id": 20,
+                    "text": trimmed,
+                    "web_content": trimmed
+                })
+                .to_string(),
+            ),
+            reference_text: Some(trimmed.to_string()),
+        },
         "polish" => BuiltPrompt {
             system: "你是文字润色助手。在不改变原意的前提下，让表达更自然、流畅、专业、简洁。保持原语言，只输出润色后的文本本身，不要附带说明。".to_string(),
             user: format!("请润色以下文本（直接给出润色结果）：\n{}", trimmed),
+            native_cmd: None,
             ability_type: None,
             ability_param: None,
             reference_text: None,
@@ -184,6 +208,7 @@ pub fn build_action_prompt(
         _ => BuiltPrompt {
             system: "你是简洁高效的 AI 划词助手。".to_string(),
             user: trimmed.to_string(),
+            native_cmd: None,
             ability_type: None,
             ability_param: None,
             reference_text: None,
@@ -192,28 +217,36 @@ pub fn build_action_prompt(
 }
 
 /// Build the Doubao `/chat/completion` JSON body.
-/// Uses the official captured block layout while disabling deep thinking for fast first-token latency.
+/// Uses the official captured ephemeral selection layout (`conversation_id: "0"`, `support_lazy_fetch_stream: true`,
+/// native `chat_ability: 101/103/107`) for fast sub-second streaming without polluting Doubao chat history.
 pub fn build_doubao_completion_payload(
     prompt: &BuiltPrompt,
     bot_id: &str,
     fp: &str,
     use_native_ability: bool,
+    conversation_id: Option<&str>,
 ) -> Value {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let now_sec = now_ms / 1000;
+
+    let active_conv = conversation_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
+    let need_create = active_conv.is_none();
 
     let mut content_blocks: Vec<Value> = Vec::new();
     let mut chat_ability = json!({});
+    let mut using_native = false;
 
-    if use_native_ability {
+    if use_native_ability && need_create {
         if let (Some(ab_type), Some(ab_param), Some(ref_text)) = (
             prompt.ability_type,
             prompt.ability_param.as_ref(),
             prompt.reference_text.as_ref(),
         ) {
+            using_native = true;
             content_blocks.push(json!({
                 "block_type": 10056,
                 "content": {
@@ -235,8 +268,11 @@ pub fn build_doubao_completion_payload(
         }
     }
 
-    let full_text = if use_native_ability && prompt.reference_text.is_some() {
-        prompt.user.clone()
+    let full_text = if using_native {
+        prompt
+            .native_cmd
+            .clone()
+            .unwrap_or_else(|| prompt.user.clone())
     } else if prompt.system.is_empty() {
         prompt.user.clone()
     } else {
@@ -247,30 +283,17 @@ pub fn build_doubao_completion_payload(
         "block_type": 10000,
         "content": {
             "text_block": {
-                "text": full_text,
-                "icon_url": "",
-                "icon_url_dark": "",
-                "summary": ""
-            },
-            "pc_event_block": ""
+                "text": full_text
+            }
         },
-        "block_id": Uuid::new_v4().to_string(),
-        "parent_id": "",
-        "meta_info": [],
-        "append_fields": [],
-        "is_finish": true,
-        "patch_type": 2
+        "block_id": Uuid::new_v4().to_string()
     }));
-
-    let local_conv_id = format!("local_{}", &Uuid::new_v4().simple().to_string()[..16]);
 
     json!({
         "client_meta": {
-            "local_conversation_id": local_conv_id,
-            "conversation_id": "",
-            "bot_id": bot_id,
-            "last_section_id": "",
-            "last_message_index": 0
+            "local_conversation_id": if need_create { "0" } else { "" },
+            "conversation_id": active_conv.unwrap_or("0"),
+            "bot_id": bot_id
         },
         "messages": [{
             "local_message_id": Uuid::new_v4().to_string(),
@@ -280,47 +303,18 @@ pub fn build_doubao_completion_payload(
         "option": {
             "send_message_scene": "",
             "create_time_ms": now_ms,
-            "collect_id": "",
-            "is_audio": false,
-            "answer_with_suggest": false,
-            "tts_switch": false,
-            "need_deep_think": 0,
-            "click_clear_context": false,
-            "from_suggest": false,
-            "is_regen": false,
-            "is_replace": false,
-            "disable_sse_cache": false,
-            "select_text_action": "",
-            "resend_for_regen": false,
-            "scene_type": 0,
-            "unique_key": Uuid::new_v4().to_string(),
-            "start_seq": 0,
-            "need_create_conversation": true,
-            "conversation_init_option": { "need_ack_conversation": true },
-            "regen_query_id": [],
-            "edit_query_id": [],
-            "regen_instruction": "",
-            "no_replace_for_regen": false,
-            "message_from": 0,
-            "shared_app_name": "",
-            "shared_app_id": "",
-            "action_bar_skill_id": 0,
+            "need_create_conversation": need_create,
             "sse_recv_event_options": { "support_chunk_delta": true },
-            "is_ai_playground": false,
-            "recovery_option": {
-                "is_recovery": false,
-                "req_create_time_sec": now_sec,
-                "append_sse_event_scene": 0
-            },
-            "message_storage_type": 0
+            "support_lazy_fetch_stream": true,
+            "message_storage_type": 1,
+            "need_deep_think": 0
         },
         "chat_ability": chat_ability,
         "ext": {
+            "answer_with_suggest": "0",
+            "is_finish": "1",
             "use_deep_think": "0",
-            "fp": fp,
-            "use_submit_pipeline": "1",
-            "commerce_credit_config_enable": "0",
-            "sub_conv_firstmet_type": "1"
+            "fp": fp
         }
     })
 }

@@ -29,6 +29,12 @@ export interface DoubaoStatus {
   updatedAt: number
 }
 
+export interface QrLoginEvent {
+  stage: 'idle' | 'loading' | 'ready' | 'scanned' | 'expired' | 'captcha' | 'success' | 'error'
+  dataUrl?: string | null
+  hint: string
+}
+
 export interface SelectionPayload {
   text: string
   x: number
@@ -51,6 +57,7 @@ export interface StreamEventPayload {
   kind: 'start' | 'delta' | 'done' | 'error' | 'status'
   text?: string | null
   channel?: string | null
+  conversationId?: string | null
   errorCode?: string | null
   error?: string | null
 }
@@ -72,7 +79,9 @@ export const ALL_ACTIONS: ActionMeta[] = [
   { id: 'translate', label: '翻译', shortLabel: '翻译' },
   { id: 'explain', label: '解释', shortLabel: '解释' },
   { id: 'summarize', label: '总结', shortLabel: '总结' },
+  { id: 'search', label: '搜索', shortLabel: '搜索' },
   { id: 'polish', label: '润色', shortLabel: '润色' },
+  { id: 'speak', label: '朗读', shortLabel: '朗读' },
   { id: 'copy', label: '复制', shortLabel: '复制' }
 ]
 
@@ -86,12 +95,16 @@ export const TARGET_LANGUAGES = [
   { code: 'de', label: 'Deutsch' }
 ]
 
-export function applyTheme(theme: string) {
+export function applyResolvedTheme(resolved: string) {
   const root = document.documentElement
+  root.dataset.theme = resolved === 'dark' ? 'dark' : 'light'
+}
+
+export function applyTheme(theme: string) {
   if (theme === 'light' || theme === 'dark') {
-    root.dataset.theme = theme
+    applyResolvedTheme(theme)
     return
   }
   const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  root.dataset.theme = prefersDark ? 'dark' : 'light'
+  applyResolvedTheme(prefersDark ? 'dark' : 'light')
 }

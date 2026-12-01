@@ -4,10 +4,13 @@ use crate::config::{
 };
 use crate::prompts::{build_action_prompt, build_doubao_completion_payload, BuiltPrompt};
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN,
+    REFERER, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,6 +20,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub const DOUBAO_BASE_URL: &str = "https://www.doubao.com";
+/// Direct zero-buffer SSE streaming API gateway used by official Doubao desktop picker.
+pub const DOUBAO_STREAM_API_URL: &str = "https://api5-normal-lq.doubao.com";
 pub const DOUBAO_CHAT_URL: &str = "https://www.doubao.com/chat/";
 pub const DOUBAO_EXTENSION_BOT_ID: &str = "7338286299411103781";
 pub const WORKER_IDLE_DESTROY_SECS: u64 = 90;
@@ -25,11 +30,20 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QrLoginEvent {
+    pub stage: String, // "idle" | "loading" | "ready" | "scanned" | "expired" | "captcha" | "success" | "error"
+    pub data_url: Option<String>,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StreamEventPayload {
     pub request_id: String,
     pub kind: String, // "start" | "delta" | "done" | "error" | "status"
     pub text: Option<String>,
     pub channel: Option<String>,
+    pub conversation_id: Option<String>,
     pub error_code: Option<String>, // "not_logged_in" | "auth_expired" | "risk_control" | "api_error"
     pub error: Option<String>,
 }
@@ -52,7 +66,10 @@ enum DoubaoStreamErr {
 }
 
 pub struct DoubaoRuntime {
+    /// Standard HTTP client (respects proxy env, used for OpenAI-compatible APIs).
     pub http: reqwest::Client,
+    /// Direct zero-proxy HTTP client for domestic Doubao SSE gateway (avoids local proxy buffering).
+    pub doubao_http: reqwest::Client,
     pub session: Mutex<DoubaoSession>,
     pub last_channel: Mutex<String>,
     pub worker_last_used: AtomicU64,
@@ -61,6 +78,7 @@ pub struct DoubaoRuntime {
     pub pending_clear_browsing_data: AtomicBool,
     pub worker_channels: Mutex<HashMap<String, mpsc::UnboundedSender<WorkerChunkMsg>>>,
     pub active_cancel: Mutex<Option<watch::Sender<bool>>>,
+    pub result_cache: Mutex<VecDeque<(String, String)>>,
 }
 
 impl DoubaoRuntime {
@@ -72,8 +90,17 @@ impl DoubaoRuntime {
             .build()
             .expect("failed to build reqwest client");
 
+        let doubao_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .expect("failed to build direct doubao reqwest client");
+
         Self {
             http,
+            doubao_http,
             session: Mutex::new(initial_session),
             last_channel: Mutex::new("none".to_string()),
             worker_last_used: AtomicU64::new(0),
@@ -82,7 +109,27 @@ impl DoubaoRuntime {
             pending_clear_browsing_data: AtomicBool::new(false),
             worker_channels: Mutex::new(HashMap::new()),
             active_cancel: Mutex::new(None),
+            result_cache: Mutex::new(VecDeque::with_capacity(64)),
         }
+    }
+
+    pub fn cache_get(&self, key: &str) -> Option<String> {
+        let guard = self.result_cache.lock().unwrap();
+        guard.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    pub fn cache_put(&self, key: String, val: String) {
+        if val.trim().is_empty() {
+            return;
+        }
+        let mut guard = self.result_cache.lock().unwrap();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(pos);
+        }
+        if guard.len() >= 64 {
+            guard.pop_front();
+        }
+        guard.push_back((key, val));
     }
 
     pub fn status(&self, app: &AppHandle) -> DoubaoStatus {
@@ -194,6 +241,13 @@ const LOGIN_META_INIT_SCRIPT: &str = r#"
 (() => {
   if (window.__PICKBAR_META_WATCHER__) return;
   window.__PICKBAR_META_WATCHER__ = true;
+  const emitEvent = (event, payload) => {
+    try {
+      if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+        window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event, payload }).catch(() => {});
+      }
+    } catch (_) {}
+  };
   const report = () => {
     try {
       let deviceId = '';
@@ -208,39 +262,259 @@ const LOGIN_META_INIT_SCRIPT: &str = r#"
       } catch (_) {}
       const fpMatch = document.cookie.match(/(?:^|;\s*)s_v_web_id=([^;]+)/);
       const fp = fpMatch ? fpMatch[1] : '';
-      if ((deviceId || webId || fp) && window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
-        window.__TAURI_INTERNALS__.invoke('doubao_report_meta', { deviceId, webId, fp }).catch(() => {});
+      if (deviceId || webId || fp) {
+        emitEvent('doubao:internal-meta', { deviceId, webId, fp });
       }
     } catch (_) {}
   };
-  setInterval(report, 1200);
-  setTimeout(report, 500);
+  setInterval(report, 1500);
+  setTimeout(report, 700);
+})();
+"#;
+
+const LOGIN_AUTO_PROMPT_SCRIPT: &str = r#"
+(() => {
+  if (window.__PICKBAR_QR_SCRAPER__) return;
+  window.__PICKBAR_QR_SCRAPER__ = true;
+
+  let lastDataUrl = '';
+  let lastStage = '';
+  let lastHint = '';
+  let clickedLoginBtn = false;
+
+  const emitQr = (stage, dataUrl, hint) => {
+    const nextUrl = dataUrl || '';
+    if (stage === lastStage && nextUrl === lastDataUrl && hint === lastHint && stage !== 'scanned') return;
+    lastStage = stage;
+    lastHint = hint;
+    if (dataUrl) lastDataUrl = dataUrl;
+    try {
+      if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {
+        window.__TAURI_INTERNALS__.invoke('plugin:event|emit', {
+          event: 'doubao:qr-update',
+          payload: {
+            stage,
+            dataUrl: dataUrl || null,
+            hint
+          }
+        }).catch(() => {});
+      }
+    } catch (_) {}
+  };
+
+  const rasterizeSvgToPng = async (svg) => {
+    const clone = svg.cloneNode(true);
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+    // Remove any cross-origin <image> inside SVG so canvas drawing never taints
+    for (const im of clone.querySelectorAll('image')) {
+      const href = im.getAttribute('href') || im.getAttribute('xlink:href') || '';
+      if (href && !href.startsWith('data:')) im.remove();
+    }
+    const xml = new XMLSerializer().serializeToString(clone);
+    const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = reject;
+        img.src = url;
+      });
+      const c = document.createElement('canvas');
+      c.width = 324;
+      c.height = 324;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, 324, 324);
+      ctx.drawImage(img, 0, 0, 324, 324);
+      return c.toDataURL('image/png');
+    } catch (_) {
+      return null;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
+
+  const toDataUrlFromImg = async (img) => {
+    const src = img.currentSrc || img.src || '';
+    if (!src) return null;
+    if (src.startsWith('data:image/')) return src;
+    try {
+      const c = document.createElement('canvas');
+      const w = img.naturalWidth || img.width || 220;
+      const h = img.naturalHeight || img.height || 220;
+      if (w < 80 || h < 80) return null;
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      return c.toDataURL('image/png');
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const findQrInDom = async () => {
+    // 1. Doubao official QR is rendered as a ~162x162 <svg> with clipPath circles/rects
+    const svgs = Array.from(document.querySelectorAll('svg'));
+    for (const svg of svgs) {
+      const rect = svg.getBoundingClientRect();
+      const w = rect.width || parseFloat(svg.getAttribute('width') || '0');
+      const h = rect.height || parseFloat(svg.getAttribute('height') || '0');
+      if (w >= 110 && h >= 110 && w <= 420 && h <= 420 && Math.abs(w - h) <= 24) {
+        const htmlLen = svg.outerHTML ? svg.outerHTML.length : 0;
+        if (htmlLen > 1200) {
+          const png = await rasterizeSvgToPng(svg);
+          if (png && png.length > 500) return png;
+        }
+      }
+    }
+
+    // 2. Fallback: square <canvas>
+    const canvases = Array.from(document.querySelectorAll('canvas'));
+    for (const cv of canvases) {
+      const rect = cv.getBoundingClientRect();
+      const w = rect.width || cv.width || 0;
+      const h = rect.height || cv.height || 0;
+      if (w >= 110 && h >= 110 && w <= 420 && h <= 420 && Math.abs(w - h) <= 24) {
+        try {
+          const url = cv.toDataURL('image/png');
+          if (url && url.length > 500) return url;
+        } catch (_) {}
+      }
+    }
+
+    // 3. Fallback: square <img>
+    const imgs = Array.from(document.querySelectorAll('img'));
+    for (const img of imgs) {
+      const rect = img.getBoundingClientRect();
+      const w = rect.width || img.naturalWidth || img.width || 0;
+      const h = rect.height || img.naturalHeight || img.height || 0;
+      if (w < 110 || h < 110 || w > 420 || h > 420 || Math.abs(w - h) > 24) continue;
+      const src = img.currentSrc || img.src || '';
+      if (src.startsWith('data:image/') || src.includes('qr')) {
+        const dataUrl = await toDataUrlFromImg(img);
+        if (dataUrl && dataUrl.length > 500) return dataUrl;
+      }
+    }
+
+    return null;
+  };
+
+  let tickCount = 0;
+  let busy = false;
+  const poll = async () => {
+    if (busy) return;
+    busy = true;
+    tickCount++;
+    try {
+      const bodyText = document.body ? (document.body.innerText || '') : '';
+
+      // Auto-click top-right "登录" button once to summon the QR dialog
+      if (!clickedLoginBtn && !bodyText.includes('扫码登录')) {
+        const btns = Array.from(document.querySelectorAll('button'));
+        const loginBtn = btns.find((b) => (b.textContent || '').trim() === '登录');
+        if (loginBtn) {
+          clickedLoginBtn = true;
+          emitQr('loading', null, '正在打开豆包官方二维码…');
+          loginBtn.click();
+          return;
+        }
+      }
+
+      // Detect scanned / confirm state
+      if (bodyText.includes('已扫码') || bodyText.includes('请在手机上确认') || bodyText.includes('确认登录')) {
+        emitQr('scanned', lastDataUrl, '已扫码，请在手机豆包/飞书 App 上点击确认');
+        return;
+      }
+
+      // Detect expired QR and auto-click refresh overlay if present
+      if (bodyText.includes('二维码已失效') || bodyText.includes('二维码已过期') || bodyText.includes('点击刷新')) {
+        emitQr('expired', lastDataUrl, '二维码已过期，正在自动刷新…');
+        const refreshEl = Array.from(document.querySelectorAll('button, div, span')).find((el) => {
+          const t = (el.textContent || '').trim();
+          return t === '点击刷新' || t === '刷新' || t === '重新获取';
+        });
+        if (refreshEl) refreshEl.click();
+        return;
+      }
+
+      // Extract real official QR image as crisp PNG
+      const qrDataUrl = await findQrInDom();
+      if (qrDataUrl) {
+        emitQr('ready', qrDataUrl, '请打开手机 豆包 / 飞书 App 扫码登录');
+      } else if (tickCount > 20 && !lastDataUrl) {
+        emitQr('loading', null, '官网加载较慢，也可点击下方「改用网页 / 手机号」登录');
+      }
+    } catch (_) {
+    } finally {
+      busy = false;
+    }
+  };
+
+  setInterval(() => { void poll(); }, 700);
+  setTimeout(() => { void poll(); }, 600);
 })();
 "#;
 
 /// Open an isolated Doubao official web login window.
-/// As soon as auth cookies land, persist them and IMMEDIATELY destroy the WebView window (0 idle RAM).
-pub fn open_login_window(app: &AppHandle, rt: Arc<DoubaoRuntime>, force_fresh: bool) -> Result<(), String> {
+/// When `inline_hidden` is true, keeps the window invisible and streams the live official QR code
+/// directly into the Settings page; destroys the WebView the instant auth cookies land (0 idle RAM).
+pub fn open_login_window(
+    app: &AppHandle,
+    rt: Arc<DoubaoRuntime>,
+    force_fresh: bool,
+    inline_hidden: bool,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("doubao-login") {
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        return Ok(());
+        if inline_hidden {
+            // Restart fresh inline QR session cleanly
+            let _ = existing.destroy();
+        } else {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+    }
+
+    if inline_hidden {
+        let _ = app.emit(
+            "doubao:qr-update",
+            QrLoginEvent {
+                stage: "loading".to_string(),
+                data_url: None,
+                hint: "正在获取官方豆包二维码…".to_string(),
+            },
+        );
     }
 
     let was_already_logged_in = rt.session.lock().unwrap().is_logged_in();
     let should_clear = force_fresh || rt.pending_clear_browsing_data.swap(false, Ordering::SeqCst);
 
     let url = Url::parse(DOUBAO_CHAT_URL).map_err(|e| e.to_string())?;
+    let init_script = format!("{}\n{}", LOGIN_META_INIT_SCRIPT, LOGIN_AUTO_PROMPT_SCRIPT);
     let win = WebviewWindowBuilder::new(app, "doubao-login", WebviewUrl::External(url))
         .title("轻划 PickBar · 登录豆包（扫码成功后自动关闭释放内存）")
-        .inner_size(520.0, 660.0)
-        .min_inner_size(420.0, 520.0)
+        .inner_size(980.0, 700.0)
+        .min_inner_size(640.0, 540.0)
         .center()
         .resizable(true)
-        .initialization_script(LOGIN_META_INIT_SCRIPT)
+        .visible(!inline_hidden)
+        .skip_taskbar(inline_hidden)
+        .focused(!inline_hidden)
+        .user_agent(CHROME_UA)
+        .initialization_script(&init_script)
         .build()
         .map_err(|e| format!("无法打开豆包登录窗口: {}", e))?;
+
+    let is_dark = crate::windows::detect_system_theme() == "dark";
+    let _ = win.set_theme(Some(if is_dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
 
     if should_clear {
         let _ = win.clear_all_browsing_data();
@@ -253,9 +527,8 @@ pub fn open_login_window(app: &AppHandle, rt: Arc<DoubaoRuntime>, force_fresh: b
     let app_handle = app.clone();
     let rt_clone = rt.clone();
     tauri::async_runtime::spawn(async move {
-        // Give initial navigation a moment so stale pre-clear cookies don't trigger falsely
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        let auto_close = !was_already_logged_in || force_fresh;
+        let auto_close = inline_hidden || !was_already_logged_in || force_fresh;
         let mut settled_ticks = 0u8;
 
         loop {
@@ -270,7 +543,6 @@ pub fn open_login_window(app: &AppHandle, rt: Arc<DoubaoRuntime>, force_fresh: b
 
             if has_auth {
                 settled_ticks += 1;
-                // Persist immediately and wait 1 more tick for csrf/msToken/localStorage meta to settle
                 if settled_ticks >= 2 {
                     {
                         let mut sess = rt_clone.session.lock().unwrap();
@@ -290,7 +562,15 @@ pub fn open_login_window(app: &AppHandle, rt: Arc<DoubaoRuntime>, force_fresh: b
                         let _ = save_doubao_session(&app_handle, &sess);
                     }
 
-                    // If user logged in freshly, destroy the WebView immediately so 0 browser stays in RAM!
+                    let _ = app_handle.emit(
+                        "doubao:qr-update",
+                        QrLoginEvent {
+                            stage: "success".to_string(),
+                            data_url: None,
+                            hint: "登录成功，临时登录页已自动销毁释放内存".to_string(),
+                        },
+                    );
+
                     if auto_close {
                         let _ = login_win.destroy();
                         rt_clone.emit_status(&app_handle);
@@ -310,10 +590,38 @@ pub fn open_login_window(app: &AppHandle, rt: Arc<DoubaoRuntime>, force_fresh: b
     Ok(())
 }
 
+/// Switch an active hidden inline QR session into a visible full web login window (e.g., for SMS / Feishu / captcha).
+pub fn reveal_login_window(app: &AppHandle, rt: Arc<DoubaoRuntime>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("doubao-login") {
+        let _ = win.set_skip_taskbar(false);
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        rt.emit_status(app);
+        return Ok(());
+    }
+    open_login_window(app, rt, false, false)
+}
+
+/// Immediately destroy any active temporary login WebView and reset inline QR UI.
+pub fn cancel_login_window(app: &AppHandle, rt: &DoubaoRuntime) {
+    if let Some(win) = app.get_webview_window("doubao-login") {
+        let _ = win.destroy();
+    }
+    let _ = app.emit(
+        "doubao:qr-update",
+        QrLoginEvent {
+            stage: "idle".to_string(),
+            data_url: None,
+            hint: String::new(),
+        },
+    );
+    rt.emit_status(app);
+}
+
 /// Open verification window when ByteDance returns captcha challenge (710022004).
 pub fn open_captcha_window(app: &AppHandle, rt: Arc<DoubaoRuntime>) -> Result<(), String> {
-    // Reuse login window without clearing cookies so user only solves captcha once and closes
-    open_login_window(app, rt, false)
+    open_login_window(app, rt, false, false)
 }
 
 pub fn logout_doubao(app: &AppHandle, rt: &DoubaoRuntime) -> Result<(), String> {
@@ -369,6 +677,8 @@ pub async fn run_ai_stream(
     text: String,
     target_lang: String,
     followup: Option<String>,
+    conversation_id: Option<String>,
+    bypass_cache: bool,
 ) {
     let mut cancel_rx = rt.register_new_cancel_token();
     let prompt = build_action_prompt(&action, &text, &target_lang, followup.as_deref());
@@ -382,9 +692,37 @@ pub async fn run_ai_stream(
         kind: "start".to_string(),
         text: None,
         channel: None,
+        conversation_id: None,
         error_code: None,
         error: None,
     });
+
+    // 0ms instant hit from in-memory LRU cache for repeated lookups / language switches
+    let is_cacheable = followup.is_none() && !bypass_cache && action != "search";
+    let cache_key = format!("{:?}|{}|{}|{}", cfg.backend, action, target_lang, text.trim());
+    if is_cacheable {
+        if let Some(cached) = rt.cache_get(&cache_key) {
+            emit(StreamEventPayload {
+                request_id: request_id.clone(),
+                kind: "delta".to_string(),
+                text: Some(cached),
+                channel: Some("cache".to_string()),
+                conversation_id: None,
+                error_code: None,
+                error: None,
+            });
+            emit(StreamEventPayload {
+                request_id,
+                kind: "done".to_string(),
+                text: None,
+                channel: Some("cache".to_string()),
+                conversation_id: None,
+                error_code: None,
+                error: None,
+            });
+            return;
+        }
+    }
 
     match cfg.backend {
         BackendKind::OpenAiCompatible => {
@@ -397,19 +735,24 @@ pub async fn run_ai_stream(
                     kind: "error".to_string(),
                     text: None,
                     channel: Some("openai".to_string()),
+                    conversation_id: None,
                     error_code: Some("api_error".to_string()),
                     error: Some("请先在设置中填写 API Key（或切换回免 Key 的豆包扫码模式）".to_string()),
                 });
                 return;
             }
             match stream_openai_compatible(&rt.http, &cfg, &prompt, &request_id, &app, &mut cancel_rx).await {
-                Ok(()) => {
+                Ok(full_text) => {
+                    if is_cacheable {
+                        rt.cache_put(cache_key, full_text);
+                    }
                     *rt.last_channel.lock().unwrap() = "openai".to_string();
                     emit(StreamEventPayload {
                         request_id,
                         kind: "done".to_string(),
                         text: None,
                         channel: Some("openai".to_string()),
+                        conversation_id: None,
                         error_code: None,
                         error: None,
                     });
@@ -421,6 +764,7 @@ pub async fn run_ai_stream(
                         kind: "error".to_string(),
                         text: None,
                         channel: Some("openai".to_string()),
+                        conversation_id: None,
                         error_code: Some("api_error".to_string()),
                         error: Some(format!("{:?}", e)),
                     });
@@ -435,6 +779,7 @@ pub async fn run_ai_stream(
                     kind: "error".to_string(),
                     text: None,
                     channel: Some("doubao".to_string()),
+                    conversation_id: None,
                     error_code: Some("not_logged_in".to_string()),
                     error: Some("尚未登录豆包账号，点击下方按钮扫码登录（登录后自动关闭登录窗，0 后台常驻）".to_string()),
                 });
@@ -457,11 +802,15 @@ pub async fn run_ai_stream(
                     &session,
                     &prompt,
                     &request_id,
+                    conversation_id.as_deref(),
                     &mut cancel_rx,
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok((full_text, conv_id)) => {
+                        if is_cacheable {
+                            rt.cache_put(cache_key, full_text);
+                        }
                         *rt.last_channel.lock().unwrap() = "doubao_http".to_string();
                         rt.emit_status(&app);
                         emit(StreamEventPayload {
@@ -469,6 +818,7 @@ pub async fn run_ai_stream(
                             kind: "done".to_string(),
                             text: None,
                             channel: Some("doubao_http".to_string()),
+                            conversation_id: conv_id,
                             error_code: None,
                             error: None,
                         });
@@ -481,6 +831,7 @@ pub async fn run_ai_stream(
                             kind: "error".to_string(),
                             text: None,
                             channel: Some("doubao_http".to_string()),
+                            conversation_id: None,
                             error_code: Some("auth_expired".to_string()),
                             error: Some(format!("豆包登录态已失效，请重新扫码登录（{}）", msg)),
                         });
@@ -493,6 +844,7 @@ pub async fn run_ai_stream(
                                 kind: "error".to_string(),
                                 text: None,
                                 channel: Some("doubao_http".to_string()),
+                                conversation_id: None,
                                 error_code: Some("risk_control".to_string()),
                                 error: Some(format!("纯 HTTP 触发风控 ({})：{}", code, msg)),
                             });
@@ -503,6 +855,7 @@ pub async fn run_ai_stream(
                             kind: "status".to_string(),
                             text: Some("纯 HTTP 遇签名校验，正按需切换内置签名通道（闲置 90s 自动释放）…".to_string()),
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: None,
                             error_code: None,
                             error: None,
                         });
@@ -514,6 +867,7 @@ pub async fn run_ai_stream(
                                 kind: "error".to_string(),
                                 text: None,
                                 channel: Some("doubao_http".to_string()),
+                                conversation_id: None,
                                 error_code: Some("api_error".to_string()),
                                 error: Some(msg),
                             });
@@ -524,6 +878,7 @@ pub async fn run_ai_stream(
                             kind: "status".to_string(),
                             text: Some("切换按需内置签名通道中…".to_string()),
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: None,
                             error_code: None,
                             error: None,
                         });
@@ -538,11 +893,15 @@ pub async fn run_ai_stream(
                     &session,
                     &prompt,
                     &request_id,
+                    conversation_id.as_deref(),
                     &mut cancel_rx,
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok((full_text, conv_id)) => {
+                        if is_cacheable {
+                            rt.cache_put(cache_key, full_text);
+                        }
                         *rt.last_channel.lock().unwrap() = "doubao_webview".to_string();
                         rt.emit_status(&app);
                         emit(StreamEventPayload {
@@ -550,6 +909,7 @@ pub async fn run_ai_stream(
                             kind: "done".to_string(),
                             text: None,
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: conv_id,
                             error_code: None,
                             error: None,
                         });
@@ -561,6 +921,7 @@ pub async fn run_ai_stream(
                             kind: "error".to_string(),
                             text: None,
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: None,
                             error_code: Some("auth_expired".to_string()),
                             error: Some(format!("豆包登录态已失效，请重新扫码（{}）", msg)),
                         });
@@ -571,6 +932,7 @@ pub async fn run_ai_stream(
                             kind: "error".to_string(),
                             text: None,
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: None,
                             error_code: Some("risk_control".to_string()),
                             error: Some(format!(
                                 "触发豆包安全验证（{}），请点击下方按钮完成一次滑块验证即可恢复。{}",
@@ -584,6 +946,7 @@ pub async fn run_ai_stream(
                             kind: "error".to_string(),
                             text: None,
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: None,
                             error_code: Some("api_error".to_string()),
                             error: Some(msg),
                         });
@@ -603,14 +966,15 @@ pub async fn probe_doubao(app: &AppHandle, rt: Arc<DoubaoRuntime>) -> Result<Str
     let prompt = BuiltPrompt {
         system: String::new(),
         user: "只回复OK".to_string(),
+        native_cmd: None,
         ability_type: None,
         ability_param: None,
         reference_text: None,
     };
     let (_tx, mut rx) = watch::channel(false);
     let probe_id = format!("probe_{}", Uuid::new_v4().simple());
-    match stream_doubao_pure_http(app, &rt, &session, &prompt, &probe_id, &mut rx).await {
-        Ok(()) => Ok("纯 HTTP 直连畅通（0 后台浏览器常驻）".to_string()),
+    match stream_doubao_pure_http(app, &rt, &session, &prompt, &probe_id, None, &mut rx).await {
+        Ok(_) => Ok("纯 HTTP 直连畅通（api5-normal-lq 零缓冲真流式 · 0 后台浏览器）".to_string()),
         Err(DoubaoStreamErr::RiskControl(code, _)) => {
             Ok(format!("Cookie 有效（纯 HTTP 遇风控 {}，划词时将自动按需走内置签名通道）", code))
         }
@@ -630,8 +994,9 @@ async fn stream_doubao_pure_http(
     session: &DoubaoSession,
     prompt: &BuiltPrompt,
     request_id: &str,
+    conversation_id: Option<&str>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), DoubaoStreamErr> {
+) -> Result<(String, Option<String>), DoubaoStreamErr> {
     let device_id = if session.device_id.is_empty() {
         "714003710229497".to_string()
     } else {
@@ -672,14 +1037,21 @@ async fn stream_doubao_pure_http(
         params.push(("msToken", ms_token));
     }
 
-    let url = Url::parse_with_params(&format!("{}/chat/completion", DOUBAO_BASE_URL), &params)
+    let url = Url::parse_with_params(&format!("{}/chat/completion", DOUBAO_STREAM_API_URL), &params)
         .map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?;
 
-    let payload = build_doubao_completion_payload(prompt, DOUBAO_EXTENSION_BOT_ID, &fp, false);
+    let payload = build_doubao_completion_payload(
+        prompt,
+        DOUBAO_EXTENSION_BOT_ID,
+        &fp,
+        true,
+        conversation_id,
+    );
 
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert(ORIGIN, HeaderValue::from_static(DOUBAO_BASE_URL));
     headers.insert(REFERER, HeaderValue::from_static(DOUBAO_CHAT_URL));
@@ -696,7 +1068,7 @@ async fn stream_doubao_pure_http(
 
     let resp = tokio::select! {
         _ = cancel_rx.changed() => return Err(DoubaoStreamErr::Cancelled),
-        r = rt.http.post(url).headers(headers).json(&payload).send() => {
+        r = rt.doubao_http.post(url).headers(headers).json(&payload).send() => {
             r.map_err(|e| DoubaoStreamErr::Transport(format!("网络请求失败: {}", e)))?
         }
     };
@@ -764,7 +1136,7 @@ async fn stream_doubao_pure_http(
     let mut buffer = String::new();
     let mut current_event = String::new();
     let mut parser = DoubaoSseState::default();
-    let mut got_any_text = false;
+    let mut full_text = String::new();
 
     loop {
         let next_chunk = tokio::select! {
@@ -796,7 +1168,7 @@ async fn stream_doubao_pure_http(
                 }
                 match parser.process_event(&current_event, data_str) {
                     Ok(Some(delta)) => {
-                        got_any_text = true;
+                        full_text.push_str(&delta);
                         if !request_id.starts_with("probe_") {
                             let _ = app.emit(
                                 "ai:stream",
@@ -805,6 +1177,7 @@ async fn stream_doubao_pure_http(
                                     kind: "delta".to_string(),
                                     text: Some(delta),
                                     channel: Some("doubao_http".to_string()),
+                                    conversation_id: None,
                                     error_code: None,
                                     error: None,
                                 },
@@ -818,13 +1191,13 @@ async fn stream_doubao_pure_http(
         }
     }
 
-    if !got_any_text {
+    if full_text.is_empty() {
         return Err(DoubaoStreamErr::RiskControl(
             0,
             "未收到模型返回文本（可能需要网页签名）".to_string(),
         ));
     }
-    Ok(())
+    Ok((full_text, parser.conversation_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -844,6 +1217,7 @@ async fn ensure_worker_window(app: &AppHandle, rt: &DoubaoRuntime) -> Result<tau
         .skip_taskbar(true)
         .decorations(false)
         .focused(false)
+        .user_agent(CHROME_UA)
         .initialization_script(LOGIN_META_INIT_SCRIPT)
         .build()
         .map_err(|e| DoubaoStreamErr::Transport(format!("创建按需签名通道失败: {}", e)))?;
@@ -862,8 +1236,9 @@ async fn stream_doubao_via_worker(
     session: &DoubaoSession,
     prompt: &BuiltPrompt,
     request_id: &str,
+    conversation_id: Option<&str>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), DoubaoStreamErr> {
+) -> Result<(String, Option<String>), DoubaoStreamErr> {
     rt.worker_active_requests.fetch_add(1, Ordering::SeqCst);
     rt.worker_last_used.store(now_unix_secs(), Ordering::SeqCst);
 
@@ -886,7 +1261,13 @@ async fn stream_doubao_via_worker(
         .insert(request_id.to_string(), tx);
 
     let fp = session.effective_fp();
-    let payload = build_doubao_completion_payload(prompt, DOUBAO_EXTENSION_BOT_ID, &fp, false);
+    let payload = build_doubao_completion_payload(
+        prompt,
+        DOUBAO_EXTENSION_BOT_ID,
+        &fp,
+        true,
+        conversation_id,
+    );
     let payload_str = serde_json::to_string(&payload).map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?;
 
     let web_id = if session.web_id.is_empty() {
@@ -908,7 +1289,10 @@ async fn stream_doubao_via_worker(
   const bodyStr = {body};
   const send = (payload) => {{
     try {{
-      window.__TAURI_INTERNALS__.invoke('doubao_worker_chunk', {{ requestId: reqId, ...payload }}).catch(() => {{}});
+      window.__TAURI_INTERNALS__.invoke('plugin:event|emit', {{
+        event: 'doubao:internal-worker-chunk',
+        payload: {{ requestId: reqId, ...payload }}
+      }}).catch(() => {{}});
     }} catch (_) {{}}
   }};
   try {{
@@ -962,7 +1346,7 @@ async fn stream_doubao_via_worker(
         .map_err(|e| DoubaoStreamErr::Transport(format!("执行内置签名通道失败: {}", e)))?;
 
     let mut parser = DoubaoSseState::default();
-    let mut got_any_text = false;
+    let mut full_text = String::new();
 
     loop {
         let msg = tokio::select! {
@@ -1005,7 +1389,7 @@ async fn stream_doubao_via_worker(
         if !m.data.is_empty() {
             match parser.process_event(&m.event, &m.data) {
                 Ok(Some(delta)) => {
-                    got_any_text = true;
+                    full_text.push_str(&delta);
                     let _ = app.emit(
                         "ai:stream",
                         StreamEventPayload {
@@ -1013,6 +1397,7 @@ async fn stream_doubao_via_worker(
                             kind: "delta".to_string(),
                             text: Some(delta),
                             channel: Some("doubao_webview".to_string()),
+                            conversation_id: None,
                             error_code: None,
                             error: None,
                         },
@@ -1028,13 +1413,13 @@ async fn stream_doubao_via_worker(
         }
     }
 
-    if !got_any_text {
+    if full_text.is_empty() {
         return Err(DoubaoStreamErr::AuthExpired(
             "内置通道未收到内容，可能需要重新扫码登录豆包".to_string(),
         ));
     }
 
-    Ok(())
+    Ok((full_text, parser.conversation_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,6 +1430,7 @@ async fn stream_doubao_via_worker(
 struct DoubaoSseState {
     thinking_markers: u32,
     in_thinking: bool,
+    conversation_id: Option<String>,
 }
 
 impl DoubaoSseState {
@@ -1052,6 +1438,20 @@ impl DoubaoSseState {
         let Ok(obj) = serde_json::from_str::<Value>(data_str) else {
             return Ok(None);
         };
+
+        if event_name == "SSE_ACK" {
+            if let Some(cid) = obj
+                .get("ack_client_meta")
+                .and_then(|m| m.get("conversation_id"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = cid.trim();
+                if !trimmed.is_empty() && trimmed != "0" {
+                    self.conversation_id = Some(trimmed.to_string());
+                }
+            }
+            return Ok(None);
+        }
 
         if event_name == "gateway-error" {
             let code = obj.get("code").and_then(Value::as_i64).unwrap_or(0);
@@ -1164,7 +1564,7 @@ async fn stream_openai_compatible(
     request_id: &str,
     app: &AppHandle,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), DoubaoStreamErr> {
+) -> Result<String, DoubaoStreamErr> {
     let base = cfg.openai.base_url.trim_end_matches('/');
     let endpoint = if base.ends_with("/chat/completions") {
         base.to_string()
@@ -1218,6 +1618,7 @@ async fn stream_openai_compatible(
 
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
+    let mut full_text = String::new();
 
     loop {
         let next_chunk = tokio::select! {
@@ -1239,7 +1640,7 @@ async fn stream_openai_compatible(
             };
             let data = data.trim();
             if data == "[DONE]" {
-                return Ok(());
+                return Ok(full_text);
             }
             if let Ok(v) = serde_json::from_str::<Value>(data) {
                 if let Some(delta) = v
@@ -1250,6 +1651,7 @@ async fn stream_openai_compatible(
                     .and_then(Value::as_str)
                 {
                     if !delta.is_empty() {
+                        full_text.push_str(delta);
                         let _ = app.emit(
                             "ai:stream",
                             StreamEventPayload {
@@ -1257,6 +1659,7 @@ async fn stream_openai_compatible(
                                 kind: "delta".to_string(),
                                 text: Some(delta.to_string()),
                                 channel: Some("openai".to_string()),
+                                conversation_id: None,
                                 error_code: None,
                                 error: None,
                             },
@@ -1267,7 +1670,7 @@ async fn stream_openai_compatible(
         }
     }
 
-    Ok(())
+    Ok(full_text)
 }
 
 #[cfg(test)]
