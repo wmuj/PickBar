@@ -1,0 +1,528 @@
+use crate::selection::{normalize_selected_text, SelectionControl, SelectionPayload, SelectionSignal};
+use once_cell::sync::OnceCell;
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetDoubleClickTime, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, SetForegroundWindow, SetWindowsHookExW, WindowFromPoint, GA_ROOT,
+    HHOOK, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN,
+};
+use std::sync::atomic::AtomicIsize;
+
+static LAST_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+
+enum HookAction {
+    SelectionCandidate { x: i32, y: i32 },
+    OutsideClick,
+}
+
+static HOOK_TX: OnceCell<mpsc::Sender<HookAction>> = OnceCell::new();
+
+struct MouseTrack {
+    down_pos: Option<(i32, i32)>,
+    down_in_self: bool,
+    last_up_pos: Option<(i32, i32)>,
+    last_up_time: Option<Instant>,
+    double_click_ms: u64,
+}
+
+static MOUSE_STATE: OnceCell<std::sync::Mutex<MouseTrack>> = OnceCell::new();
+
+fn is_point_in_own_process(x: i32, y: i32) -> bool {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // WebView2 child render windows belong to msedgewebview2.exe; walk up to the top-level host HWND.
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let check = if root.0.is_null() { hwnd } else { root };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(check, Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let x = info.pt.x;
+        let y = info.pt.y;
+
+        if let Some(state_lock) = MOUSE_STATE.get() {
+            if let Ok(mut st) = state_lock.try_lock() {
+                match msg {
+                    WM_LBUTTONDOWN => {
+                        let in_self = is_point_in_own_process(x, y);
+                        st.down_in_self = in_self;
+                        st.down_pos = Some((x, y));
+                        if !in_self {
+                            if let Some(tx) = HOOK_TX.get() {
+                                let _ = tx.send(HookAction::OutsideClick);
+                            }
+                        }
+                    }
+                    WM_LBUTTONUP => {
+                        let was_in_self = st.down_in_self;
+                        let down = st.down_pos.take();
+                        st.down_in_self = false;
+
+                        if !was_in_self && !is_point_in_own_process(x, y) {
+                            let now = Instant::now();
+                            let is_drag = down
+                                .map(|(dx, dy)| {
+                                    let dist_sq = ((x - dx) as i64).pow(2) + ((y - dy) as i64).pow(2);
+                                    dist_sq >= 64 // >= 8px
+                                })
+                                .unwrap_or(false);
+
+                            let is_dbl = match (st.last_up_pos, st.last_up_time) {
+                                (Some((px, py)), Some(pt)) => {
+                                    let dt = now.duration_since(pt).as_millis() as u64;
+                                    let dist_sq = ((x - px) as i64).pow(2) + ((y - py) as i64).pow(2);
+                                    dt <= st.double_click_ms && dist_sq <= 36
+                                }
+                                _ => false,
+                            };
+
+                            st.last_up_pos = Some((x, y));
+                            st.last_up_time = Some(now);
+
+                            if is_drag || is_dbl {
+                                if let Some(tx) = HOOK_TX.get() {
+                                    let _ = tx.send(HookAction::SelectionCandidate { x, y });
+                                }
+                            }
+                        }
+                    }
+                    WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
+                        if !is_point_in_own_process(x, y) {
+                            if let Some(tx) = HOOK_TX.get() {
+                                let _ = tx.send(HookAction::OutsideClick);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+pub fn start_listener(
+    control: Arc<SelectionControl>,
+    on_signal: Arc<dyn Fn(SelectionSignal) + Send + Sync + 'static>,
+) {
+    let (tx, rx) = mpsc::channel::<HookAction>();
+    if HOOK_TX.set(tx).is_err() {
+        return;
+    }
+
+    let dbl_ms = unsafe { GetDoubleClickTime().max(300) as u64 };
+    let _ = MOUSE_STATE.set(std::sync::Mutex::new(MouseTrack {
+        down_pos: None,
+        down_in_self: false,
+        last_up_pos: None,
+        last_up_time: None,
+        double_click_ms: dbl_ms,
+    }));
+
+    // Thread 1: Low-level mouse hook message pump (never blocks cursor)
+    thread::Builder::new()
+        .name("pickbar-mouse-hook".to_string())
+        .spawn(|| unsafe {
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0);
+            if hook.is_err() {
+                return;
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
+        })
+        .ok();
+
+    // Thread 2: COM / UIA + clipboard-safe selection reader
+    thread::Builder::new()
+        .name("pickbar-selection-worker".to_string())
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let uia: Option<IUIAutomation> =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+
+            while let Ok(action) = rx.recv() {
+                match action {
+                    HookAction::OutsideClick => {
+                        on_signal(SelectionSignal::OutsideClick);
+                    }
+                    HookAction::SelectionCandidate { x, y } => {
+                        if !control.enabled.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        // Drain bursty queued events so we only process the latest mouse-up
+                        let mut final_x = x;
+                        let mut final_y = y;
+                        let mut cancelled = false;
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                HookAction::SelectionCandidate { x: nx, y: ny } => {
+                                    final_x = nx;
+                                    final_y = ny;
+                                }
+                                HookAction::OutsideClick => {
+                                    cancelled = true;
+                                }
+                            }
+                        }
+                        if cancelled {
+                            continue;
+                        }
+
+                        // Give target application 45ms to finalize text selection
+                        thread::sleep(Duration::from_millis(45));
+
+                        if let Some(payload) = read_foreground_selection(
+                            uia.as_ref(),
+                            final_x,
+                            final_y,
+                            &control.excluded_apps.lock().unwrap(),
+                        ) {
+                            on_signal(SelectionSignal::Selected(payload));
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
+pub fn capture_selection_now() -> Option<SelectionPayload> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let uia: Option<IUIAutomation> =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    read_foreground_selection(uia.as_ref(), pt.x, pt.y, &[])
+}
+
+fn read_foreground_selection(
+    uia: Option<&IUIAutomation>,
+    x: i32,
+    y: i32,
+    excluded_apps: &[String],
+) -> Option<SelectionPayload> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return None;
+    }
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+    }
+    LAST_TARGET_HWND.store(fg.0 as isize, Ordering::SeqCst);
+
+    // Ignore Windows Desktop & Taskbar
+    let class_name = get_window_class(fg);
+    if matches!(
+        class_name.as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return None;
+    }
+
+    let app_name = get_process_exe_name(pid);
+    let lower_app = app_name.to_lowercase();
+    if excluded_apps
+        .iter()
+        .any(|ex| !ex.is_empty() && lower_app == ex.to_lowercase())
+    {
+        return None;
+    }
+
+    // Tier 1: Zero-clipboard UI Automation TextPattern
+    let mut editable = false;
+    if let Some(automation) = uia {
+        if let Some((uia_text, is_edit)) = try_read_via_uia(automation) {
+            editable = is_edit;
+            if let Some(clean) = normalize_selected_text(&uia_text) {
+                return Some(SelectionPayload {
+                    text: clean,
+                    x,
+                    y,
+                    editable,
+                    app_name,
+                });
+            }
+        }
+    }
+
+    // Tier 2: Clipboard-preserving Ctrl+C fallback (for Chromium/PDF/Electron/legacy apps)
+    if let Some(clip_text) = try_read_via_ctrl_c() {
+        if let Some(clean) = normalize_selected_text(&clip_text) {
+            return Some(SelectionPayload {
+                text: clean,
+                x,
+                y,
+                editable,
+                app_name,
+            });
+        }
+    }
+
+    None
+}
+
+fn try_read_via_uia(automation: &IUIAutomation) -> Option<(String, bool)> {
+    unsafe {
+        let elem = automation.GetFocusedElement().ok()?;
+        let mut editable = false;
+
+        if let Ok(ct) = elem.CurrentControlType() {
+            if ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId {
+                editable = true;
+            }
+        }
+        if let Ok(vp_unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
+            if let Ok(vp) = vp_unk.cast::<IUIAutomationValuePattern>() {
+                if let Ok(ro) = vp.CurrentIsReadOnly() {
+                    editable = !ro.as_bool();
+                }
+            }
+        }
+
+        let tp_unk = elem.GetCurrentPattern(UIA_TextPatternId).ok()?;
+        let tp: IUIAutomationTextPattern = tp_unk.cast().ok()?;
+        let ranges = tp.GetSelection().ok()?;
+        let len = ranges.Length().ok()?;
+        if len <= 0 {
+            return None;
+        }
+        let mut combined = String::new();
+        for i in 0..len.min(4) {
+            if let Ok(range) = ranges.GetElement(i) {
+                if let Ok(bstr) = range.GetText(6500) {
+                    let s = bstr.to_string();
+                    if !s.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&s);
+                    }
+                }
+            }
+        }
+        if combined.trim().is_empty() {
+            None
+        } else {
+            Some((combined, editable))
+        }
+    }
+}
+
+fn is_modifier_down() -> bool {
+    unsafe {
+        let keys = [
+            VK_CONTROL,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_MENU,
+            VK_LMENU,
+            VK_RMENU,
+            VK_SHIFT,
+            VK_LSHIFT,
+            VK_RSHIFT,
+        ];
+        keys.iter().any(|k| (GetAsyncKeyState(k.0 as i32) as u16 & 0x8000) != 0)
+    }
+}
+
+fn send_ctrl_chord(vk: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CONTROL,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: Default::default(),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_CONTROL,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn try_read_via_ctrl_c() -> Option<String> {
+    // Wait briefly if user still holds Alt/Shift/Ctrl (e.g., triggered from hotkey)
+    for _ in 0..8 {
+        if !is_modifier_down() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    if is_modifier_down() {
+        return None;
+    }
+
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let prev_text = clipboard.get_text().ok();
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+    send_ctrl_chord(VIRTUAL_KEY(0x43)); // 'C'
+
+    let mut changed = false;
+    for _ in 0..14 {
+        thread::sleep(Duration::from_millis(10));
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            changed = true;
+            break;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let captured = clipboard.get_text().ok();
+
+    // Immediately restore original clipboard text so user never loses what they copied
+    if let Some(old) = prev_text {
+        let _ = clipboard.set_text(old);
+    }
+
+    captured
+}
+
+pub fn paste_replacement(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板: {}", e))?;
+    let prev_text = clipboard.get_text().ok();
+    clipboard
+        .set_text(text.to_string())
+        .map_err(|e| format!("写入剪贴板失败: {}", e))?;
+
+    let target_raw = LAST_TARGET_HWND.load(Ordering::SeqCst);
+    if target_raw != 0 {
+        unsafe {
+            let _ = SetForegroundWindow(HWND(target_raw as *mut std::ffi::c_void));
+        }
+    }
+
+    thread::sleep(Duration::from_millis(80));
+    send_ctrl_chord(VIRTUAL_KEY(0x56)); // 'V'
+
+    if let Some(old) = prev_text {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(220));
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(old);
+            }
+        });
+    }
+    Ok(())
+}
+
+fn get_window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn get_process_exe_name(pid: u32) -> String {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 260];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok || size == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        std::path::Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    }
+}
