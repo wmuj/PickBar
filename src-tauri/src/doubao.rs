@@ -2,7 +2,10 @@ use crate::config::{
     clear_doubao_session, save_doubao_session, AppConfig, BackendKind, DoubaoSession, DoubaoStatus,
     DoubaoTransport,
 };
-use crate::prompts::{build_action_prompt, build_doubao_completion_payload, BuiltPrompt};
+use crate::prompts::{
+    build_action_prompt, build_doubao_completion_payload, target_language_label, BuiltPrompt,
+};
+use crate::tts::TtsCache;
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN,
@@ -65,6 +68,16 @@ enum DoubaoStreamErr {
     Cancelled,
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedVisionImage {
+    pub png_bytes: Vec<u8>,
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub uploaded_uri: Option<String>,
+    pub uploaded_cdn_url: Option<String>,
+}
+
 pub struct DoubaoRuntime {
     /// Standard HTTP client (respects proxy env, used for OpenAI-compatible APIs).
     pub http: reqwest::Client,
@@ -79,6 +92,8 @@ pub struct DoubaoRuntime {
     pub worker_channels: Mutex<HashMap<String, mpsc::UnboundedSender<WorkerChunkMsg>>>,
     pub active_cancel: Mutex<Option<watch::Sender<bool>>>,
     pub result_cache: Mutex<VecDeque<(String, String)>>,
+    pub tts_cache: TtsCache,
+    pub last_vision: Mutex<Option<CachedVisionImage>>,
 }
 
 impl DoubaoRuntime {
@@ -110,6 +125,8 @@ impl DoubaoRuntime {
             worker_channels: Mutex::new(HashMap::new()),
             active_cancel: Mutex::new(None),
             result_cache: Mutex::new(VecDeque::with_capacity(64)),
+            tts_cache: TtsCache::new(),
+            last_vision: Mutex::new(None),
         }
     }
 
@@ -1671,6 +1688,677 @@ async fn stream_openai_compatible(
     }
 
     Ok(full_text)
+}
+
+// ---------------------------------------------------------------------------
+// Vision OCR & Screenshot Translation (Pure HTTP 2-step upload + api5-normal-lq)
+// ---------------------------------------------------------------------------
+
+fn build_vision_prompt(action: &str, target_lang: &str, followup: Option<&str>) -> String {
+    if let Some(q) = followup.map(str::trim).filter(|s| !s.is_empty()) {
+        return q.to_string();
+    }
+    let lang_name = target_language_label(target_lang);
+    match action {
+        "ocr_extract" => {
+            "请精准提取图片中的全部文字内容（OCR），严格保持原有段落、代码或公式结构与标点，只输出提取出的文字本身，不要附带说明或客套。".to_string()
+        }
+        "ocr_explain" => {
+            "请仔细查看这张截图，用简洁清晰的中文解释图中的核心内容、术语、代码、图表或问题要点。".to_string()
+        }
+        _ => format!(
+            "请识别图片中的所有文字并自然、准确地翻译为{}。保留原有段落或列表结构；若为单个英文单词或术语，按简明词典格式给出音标与释义。不要多余客套。",
+            lang_name
+        ),
+    }
+}
+
+fn build_doubao_query_params(session: &DoubaoSession) -> Vec<(&'static str, String)> {
+    let device_id = if session.device_id.is_empty() {
+        "714003710229497".to_string()
+    } else {
+        session.device_id.clone()
+    };
+    let web_id = if session.web_id.is_empty() {
+        "7604137868021548590".to_string()
+    } else {
+        session.web_id.clone()
+    };
+    let fp = session.effective_fp();
+    let mut params: Vec<(&'static str, String)> = vec![
+        ("aid", "582478".to_string()),
+        ("real_aid", "582478".to_string()),
+        ("device_id", device_id.clone()),
+        ("tea_uuid", device_id),
+        ("web_id", web_id),
+        ("device_platform", "web".to_string()),
+        ("language", "zh".to_string()),
+        ("region", "CN".to_string()),
+        ("sys_region", "CN".to_string()),
+        ("pkg_type", "release_version".to_string()),
+        ("version_code", "20800".to_string()),
+        ("pc_version", "2.1.7".to_string()),
+        ("chromium_version", "136.0.7103.93".to_string()),
+        ("client_platform", "pc_client".to_string()),
+        ("runtime", "web".to_string()),
+        ("runtime_version", "3.5.4".to_string()),
+        ("samantha_web", "1".to_string()),
+        ("use-olympus-account", "1".to_string()),
+        ("fp", fp),
+        ("web_tab_id", Uuid::new_v4().to_string()),
+    ];
+    let ms = session.ms_token();
+    if !ms.is_empty() {
+        params.push(("msToken", ms));
+    }
+    params
+}
+
+async fn upload_doubao_image(
+    rt: &DoubaoRuntime,
+    session: &DoubaoSession,
+    png_bytes: Vec<u8>,
+) -> Result<(String, String), DoubaoStreamErr> {
+    let params = build_doubao_query_params(session);
+    let upload_url = Url::parse_with_params(
+        &format!("{}/samantha/pages/upload_image", DOUBAO_BASE_URL),
+        &params,
+    )
+    .map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+    headers.insert(ORIGIN, HeaderValue::from_static(DOUBAO_BASE_URL));
+    headers.insert(REFERER, HeaderValue::from_static(DOUBAO_CHAT_URL));
+    if let Ok(ck) = HeaderValue::from_str(&session.cookie_header()) {
+        headers.insert(COOKIE, ck);
+    }
+    let csrf = session.csrf_token();
+    if !csrf.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&csrf) {
+            headers.insert("x-tt-passport-csrf-token", v);
+        }
+    }
+
+    let part = reqwest::multipart::Part::bytes(png_bytes)
+        .file_name("shot.png")
+        .mime_str("image/png")
+        .map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?;
+    let form = reqwest::multipart::Form::new()
+        .part("data", part)
+        .text("file_type", "png");
+
+    let r1 = rt
+        .doubao_http
+        .post(upload_url)
+        .headers(headers.clone())
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e| DoubaoStreamErr::Transport(format!("上传截图失败: {}", e)))?;
+
+    let j1: Value = r1
+        .json()
+        .await
+        .map_err(|e| DoubaoStreamErr::Transport(format!("解析上传响应失败: {}", e)))?;
+    let code1 = j1.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code1 != 0 {
+        let msg = j1
+            .get("msg")
+            .and_then(Value::as_str)
+            .unwrap_or("上传图片失败")
+            .to_string();
+        if code1 == 710012001 || msg.contains("登录") {
+            return Err(DoubaoStreamErr::AuthExpired(msg));
+        }
+        return Err(DoubaoStreamErr::Transport(format!("上传截图失败: {}", msg)));
+    }
+    let uri_short = j1
+        .get("data")
+        .and_then(|d| d.get("uri"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| DoubaoStreamErr::Transport("上传响应缺少 uri".to_string()))?
+        .to_string();
+
+    // Step 2: Resolve CDN URL
+    let url2 = Url::parse_with_params(
+        &format!("{}/alice/message/get_file_url", DOUBAO_BASE_URL),
+        &params,
+    )
+    .map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?;
+
+    let mut headers2 = headers;
+    headers2.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let r2 = rt
+        .doubao_http
+        .post(url2)
+        .headers(headers2)
+        .json(&json!({
+            "uris": [uri_short],
+            "type": "image",
+            "format": "png",
+            "expire_second": 3600
+        }))
+        .send()
+        .await
+        .map_err(|e| DoubaoStreamErr::Transport(format!("获取图片链接失败: {}", e)))?;
+
+    let j2: Value = r2
+        .json()
+        .await
+        .map_err(|e| DoubaoStreamErr::Transport(format!("解析图片链接失败: {}", e)))?;
+    let finfo = j2
+        .get("data")
+        .and_then(|d| d.get("file_urls"))
+        .and_then(|f| f.get(0))
+        .ok_or_else(|| DoubaoStreamErr::Transport("未返回图片 CDN 链接".to_string()))?;
+
+    let full_uri = finfo
+        .get("uri")
+        .and_then(Value::as_str)
+        .unwrap_or(&uri_short)
+        .to_string();
+    let cdn_url = finfo
+        .get("main_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DoubaoStreamErr::Transport("缺少图片 main_url".to_string()))?
+        .to_string();
+
+    Ok((full_uri, cdn_url))
+}
+
+/// Stream multimodal screenshot OCR / translation / explanation directly via Doubao's native vision API
+/// (or OpenAI-compatible vision API when selected).
+pub async fn run_vision_stream(
+    app: AppHandle,
+    rt: Arc<DoubaoRuntime>,
+    cfg: AppConfig,
+    request_id: String,
+    action: String,
+    target_lang: String,
+    followup: Option<String>,
+    conversation_id: Option<String>,
+) {
+    let mut cancel_rx = rt.register_new_cancel_token();
+    let emit = |payload: StreamEventPayload| {
+        let _ = app.emit("ai:stream", payload);
+    };
+
+    emit(StreamEventPayload {
+        request_id: request_id.clone(),
+        kind: "start".to_string(),
+        text: None,
+        channel: None,
+        conversation_id: None,
+        error_code: None,
+        error: None,
+    });
+
+    let Some(cached_img) = rt.last_vision.lock().unwrap().clone() else {
+        emit(StreamEventPayload {
+            request_id,
+            kind: "error".to_string(),
+            text: None,
+            channel: Some("doubao_vision".to_string()),
+            conversation_id: None,
+            error_code: Some("api_error".to_string()),
+            error: Some("没有可用的截图数据，请重新按快捷键截图".to_string()),
+        });
+        return;
+    };
+
+    let prompt_text = build_vision_prompt(&action, &target_lang, followup.as_deref());
+
+    if cfg.backend == BackendKind::OpenAiCompatible {
+        match stream_openai_vision(
+            &rt.http,
+            &cfg,
+            &cached_img.data_url,
+            &prompt_text,
+            &request_id,
+            &app,
+            &mut cancel_rx,
+        )
+        .await
+        {
+            Ok(()) => emit(StreamEventPayload {
+                request_id,
+                kind: "done".to_string(),
+                text: None,
+                channel: Some("openai".to_string()),
+                conversation_id: None,
+                error_code: None,
+                error: None,
+            }),
+            Err(DoubaoStreamErr::Cancelled) => {}
+            Err(e) => emit(StreamEventPayload {
+                request_id,
+                kind: "error".to_string(),
+                text: None,
+                channel: Some("openai".to_string()),
+                conversation_id: None,
+                error_code: Some("api_error".to_string()),
+                error: Some(format!("{:?}", e)),
+            }),
+        }
+        return;
+    }
+
+    let session = rt.session.lock().unwrap().clone();
+    if !session.is_logged_in() {
+        emit(StreamEventPayload {
+            request_id,
+            kind: "error".to_string(),
+            text: None,
+            channel: Some("doubao_vision".to_string()),
+            conversation_id: None,
+            error_code: Some("not_logged_in".to_string()),
+            error: Some("尚未登录豆包账号，请先扫码登录即可免费使用截图识图翻译".to_string()),
+        });
+        return;
+    }
+
+    // Reuse uploaded URI if switching mode/language on the same screenshot (0 re-upload delay!)
+    let (uri, cdn_url) = match (cached_img.uploaded_uri, cached_img.uploaded_cdn_url) {
+        (Some(u), Some(c)) => (u, c),
+        _ => {
+            emit(StreamEventPayload {
+                request_id: request_id.clone(),
+                kind: "status".to_string(),
+                text: Some("正在上传截图至豆包识图引擎…".to_string()),
+                channel: Some("doubao_vision".to_string()),
+                conversation_id: None,
+                error_code: None,
+                error: None,
+            });
+            match upload_doubao_image(&rt, &session, cached_img.png_bytes).await {
+                Ok((u, c)) => {
+                    if let Some(slot) = rt.last_vision.lock().unwrap().as_mut() {
+                        slot.uploaded_uri = Some(u.clone());
+                        slot.uploaded_cdn_url = Some(c.clone());
+                    }
+                    (u, c)
+                }
+                Err(DoubaoStreamErr::AuthExpired(msg)) => {
+                    emit(StreamEventPayload {
+                        request_id,
+                        kind: "error".to_string(),
+                        text: None,
+                        channel: Some("doubao_vision".to_string()),
+                        conversation_id: None,
+                        error_code: Some("auth_expired".to_string()),
+                        error: Some(format!("豆包登录态已过期，请重新扫码（{}）", msg)),
+                    });
+                    return;
+                }
+                Err(e) => {
+                    emit(StreamEventPayload {
+                        request_id,
+                        kind: "error".to_string(),
+                        text: None,
+                        channel: Some("doubao_vision".to_string()),
+                        conversation_id: None,
+                        error_code: Some("api_error".to_string()),
+                        error: Some(format!("{:?}", e)),
+                    });
+                    return;
+                }
+            }
+        }
+    };
+
+    emit(StreamEventPayload {
+        request_id: request_id.clone(),
+        kind: "status".to_string(),
+        text: Some("豆包正在识图解析…".to_string()),
+        channel: Some("doubao_vision".to_string()),
+        conversation_id: None,
+        error_code: None,
+        error: None,
+    });
+
+    let active_conv = conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
+    let need_create = active_conv.is_none();
+    let fp = session.effective_fp();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let mut blocks: Vec<Value> = Vec::new();
+    if need_create {
+        blocks.push(json!({
+            "block_type": 10052,
+            "content": {
+                "attachment_block": {
+                    "attachments": [{
+                        "type": 1,
+                        "identifier": Uuid::new_v4().to_string(),
+                        "image": {
+                            "name": "shot.png",
+                            "uri": uri,
+                            "image_ori": {
+                                "url": cdn_url,
+                                "width": cached_img.width,
+                                "height": cached_img.height,
+                                "format": "png",
+                                "url_formats": {}
+                            }
+                        },
+                        "parse_state": 0,
+                        "review_state": 0
+                    }]
+                },
+                "pc_event_block": ""
+            },
+            "block_id": Uuid::new_v4().to_string(),
+            "parent_id": "",
+            "meta_info": [],
+            "append_fields": [],
+            "is_finish": true,
+            "patch_type": 2
+        }));
+    }
+    blocks.push(json!({
+        "block_type": 10000,
+        "content": { "text_block": { "text": prompt_text } },
+        "block_id": Uuid::new_v4().to_string(),
+        "parent_id": "",
+        "meta_info": [],
+        "append_fields": [],
+        "is_finish": true,
+        "patch_type": 2
+    }));
+
+    let payload = json!({
+        "client_meta": {
+            "local_conversation_id": if need_create { "0" } else { "" },
+            "conversation_id": active_conv.unwrap_or("0"),
+            "bot_id": DOUBAO_EXTENSION_BOT_ID
+        },
+        "messages": [{
+            "local_message_id": Uuid::new_v4().to_string(),
+            "content_block": blocks,
+            "message_status": 0
+        }],
+        "option": {
+            "send_message_scene": "",
+            "create_time_ms": now_ms,
+            "need_create_conversation": need_create,
+            "sse_recv_event_options": { "support_chunk_delta": true },
+            "support_lazy_fetch_stream": true,
+            "message_storage_type": 1,
+            "need_deep_think": 0
+        },
+        "chat_ability": {},
+        "ext": {
+            "answer_with_suggest": "0",
+            "is_finish": "1",
+            "use_deep_think": "0",
+            "fp": fp
+        }
+    });
+
+    let params = build_doubao_query_params(&session);
+    let url = match Url::parse_with_params(
+        &format!("{}/chat/completion", DOUBAO_STREAM_API_URL),
+        &params,
+    ) {
+        Ok(u) => u,
+        Err(e) => {
+            emit(StreamEventPayload {
+                request_id,
+                kind: "error".to_string(),
+                text: None,
+                channel: Some("doubao_vision".to_string()),
+                conversation_id: None,
+                error_code: Some("api_error".to_string()),
+                error: Some(e.to_string()),
+            });
+            return;
+        }
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(CHROME_UA));
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(ORIGIN, HeaderValue::from_static(DOUBAO_BASE_URL));
+    headers.insert(REFERER, HeaderValue::from_static(DOUBAO_CHAT_URL));
+    headers.insert("agw-js-conv", HeaderValue::from_static("str, str"));
+    if let Ok(ck) = HeaderValue::from_str(&session.cookie_header()) {
+        headers.insert(COOKIE, ck);
+    }
+    let csrf = session.csrf_token();
+    if !csrf.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&csrf) {
+            headers.insert("x-tt-passport-csrf-token", v);
+        }
+    }
+
+    let resp = tokio::select! {
+        _ = cancel_rx.changed() => return,
+        r = rt.doubao_http.post(url).headers(headers).json(&payload).send() => match r {
+            Ok(resp) => resp,
+            Err(e) => {
+                emit(StreamEventPayload {
+                    request_id,
+                    kind: "error".to_string(),
+                    text: None,
+                    channel: Some("doubao_vision".to_string()),
+                    conversation_id: None,
+                    error_code: Some("api_error".to_string()),
+                    error: Some(format!("识图请求失败: {}", e)),
+                });
+                return;
+            }
+        }
+    };
+
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        emit(StreamEventPayload {
+            request_id,
+            kind: "error".to_string(),
+            text: None,
+            channel: Some("doubao_vision".to_string()),
+            conversation_id: None,
+            error_code: Some(if st.as_u16() == 401 { "auth_expired" } else { "api_error" }.to_string()),
+            error: Some(format!("识图接口返回 {}: {}", st, &body[..body.len().min(180)])),
+        });
+        return;
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut current_event = String::new();
+    let mut parser = DoubaoSseState::default();
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel_rx.changed() => return,
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let Ok(bytes) = chunk_res else {
+            break;
+        };
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').trim().to_string();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                current_event.clear();
+                continue;
+            }
+            if let Some(ev) = line.strip_prefix("event:") {
+                current_event = ev.trim().to_string();
+                continue;
+            }
+            if let Some(data_str) = line.strip_prefix("data:") {
+                let data_str = data_str.trim();
+                if data_str.is_empty() || data_str == "{}" {
+                    continue;
+                }
+                match parser.process_event(&current_event, data_str) {
+                    Ok(Some(delta)) => emit(StreamEventPayload {
+                        request_id: request_id.clone(),
+                        kind: "delta".to_string(),
+                        text: Some(delta),
+                        channel: Some("doubao_vision".to_string()),
+                        conversation_id: None,
+                        error_code: None,
+                        error: None,
+                    }),
+                    Ok(None) => {}
+                    Err(DoubaoStreamErr::AuthExpired(msg)) => {
+                        emit(StreamEventPayload {
+                            request_id,
+                            kind: "error".to_string(),
+                            text: None,
+                            channel: Some("doubao_vision".to_string()),
+                            conversation_id: None,
+                            error_code: Some("auth_expired".to_string()),
+                            error: Some(format!("豆包登录态已过期：{}", msg)),
+                        });
+                        return;
+                    }
+                    Err(DoubaoStreamErr::RiskControl(code, msg)) => {
+                        emit(StreamEventPayload {
+                            request_id,
+                            kind: "error".to_string(),
+                            text: None,
+                            channel: Some("doubao_vision".to_string()),
+                            conversation_id: None,
+                            error_code: Some("risk_control".to_string()),
+                            error: Some(format!("触发豆包安全验证 ({})：{}", code, msg)),
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        emit(StreamEventPayload {
+                            request_id,
+                            kind: "error".to_string(),
+                            text: None,
+                            channel: Some("doubao_vision".to_string()),
+                            conversation_id: None,
+                            error_code: Some("api_error".to_string()),
+                            error: Some(format!("{:?}", e)),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    emit(StreamEventPayload {
+        request_id,
+        kind: "done".to_string(),
+        text: None,
+        channel: Some("doubao_vision".to_string()),
+        conversation_id: parser.conversation_id,
+        error_code: None,
+        error: None,
+    });
+}
+
+async fn stream_openai_vision(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    image_data_url: &str,
+    prompt_text: &str,
+    request_id: &str,
+    app: &AppHandle,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), DoubaoStreamErr> {
+    let base = cfg.openai.base_url.trim_end_matches('/');
+    let endpoint = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{}/chat/completions", base)
+    };
+
+    let body = json!({
+        "model": cfg.openai.model,
+        "stream": true,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": prompt_text },
+                { "type": "image_url", "image_url": { "url": image_data_url } }
+            ]
+        }]
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    if !cfg.openai.api_key.trim().is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", cfg.openai.api_key.trim())) {
+            headers.insert(AUTHORIZATION, v);
+        }
+    }
+
+    let resp = tokio::select! {
+        _ = cancel_rx.changed() => return Err(DoubaoStreamErr::Cancelled),
+        r = http.post(&endpoint).headers(headers).json(&body).send() => {
+            r.map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?
+        }
+    };
+    if !resp.status().is_success() {
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(DoubaoStreamErr::Transport(format!("API 返回 {}: {}", st, &txt[..txt.len().min(200)])));
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    loop {
+        let next_chunk = tokio::select! {
+            _ = cancel_rx.changed() => return Err(DoubaoStreamErr::Cancelled),
+            item = stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else { break; };
+        let bytes = chunk_res.map_err(|e| DoubaoStreamErr::Transport(e.to_string()))?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').trim().to_string();
+            buffer.drain(..=pos);
+            let Some(data) = line.strip_prefix("data:") else { continue; };
+            let data = data.trim();
+            if data == "[DONE]" { return Ok(()); }
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if let Some(delta) = v
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(Value::as_str)
+                {
+                    if !delta.is_empty() {
+                        let _ = app.emit("ai:stream", StreamEventPayload {
+                            request_id: request_id.to_string(),
+                            kind: "delta".to_string(),
+                            text: Some(delta.to_string()),
+                            channel: Some("openai".to_string()),
+                            conversation_id: None,
+                            error_code: None,
+                            error: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -6,11 +6,13 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Image as ImageIcon,
   Loader2,
   Pin,
   QrCode,
   Replace,
   RotateCcw,
+  ScanText,
   Send,
   Settings,
   ShieldAlert,
@@ -27,7 +29,7 @@ import {
   applyResolvedTheme
 } from '../types'
 
-const RESULT_TABS = [
+const TEXT_TABS = [
   { id: 'translate', label: '翻译' },
   { id: 'explain', label: '解释' },
   { id: 'summarize', label: '总结' },
@@ -35,8 +37,15 @@ const RESULT_TABS = [
   { id: 'polish', label: '润色' }
 ]
 
+const VISION_TABS = [
+  { id: 'ocr_translate', label: '识图翻译' },
+  { id: 'ocr_extract', label: '提取文字' },
+  { id: 'ocr_explain', label: '解释图片' }
+]
+
 const CHANNEL_LABEL: Record<string, string> = {
   doubao_http: '豆包直连流式 · 0 后台浏览器',
+  doubao_vision: '豆包原生识图 · 0 后台浏览器',
   doubao_webview: '豆包按需通道 · 闲置 90s 释放',
   cache: '本地热词缓存 · 0ms 秒出',
   openai: '自定义 OpenAI API',
@@ -51,9 +60,11 @@ export function ResultView() {
   const [channel, setChannel] = useState('')
   const [conversationId, setConversationId] = useState<string | null>(null)
   const [speakingTarget, setSpeakingTarget] = useState<'source' | 'result' | null>(null)
+  const [speakingLoading, setSpeakingLoading] = useState<'source' | 'result' | null>(null)
   const [errorInfo, setErrorInfo] = useState<{ code: string; message: string } | null>(null)
   const [pinned, setPinned] = useState(false)
   const [sourceExpanded, setSourceExpanded] = useState(false)
+  const [thumbExpanded, setThumbExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
   const [followup, setFollowup] = useState('')
 
@@ -69,12 +80,14 @@ export function ResultView() {
       activeReqRef.current = ev.payload.requestId
       stopSpeaking()
       setSpeakingTarget(null)
+      setSpeakingLoading(null)
       setSession(ev.payload)
       setContent('')
       setStatusHint('')
       setErrorInfo(null)
       setStreaming(true)
       setSourceExpanded(false)
+      setThumbExpanded(false)
       setFollowup('')
     })
 
@@ -109,6 +122,7 @@ export function ResultView() {
       if (e.key === 'Escape') {
         stopSpeaking()
         setSpeakingTarget(null)
+        setSpeakingLoading(null)
         void invoke('hide_result_window')
       }
     }
@@ -128,6 +142,10 @@ export function ResultView() {
     }
   }, [content, streaming])
 
+  const isVision = session?.mode === 'vision'
+  const tabs = isVision ? VISION_TABS : TEXT_TABS
+  const showLangSelect = session?.action === 'translate' || session?.action === 'ocr_translate'
+
   const rerun = async (overrides?: {
     action?: string
     targetLang?: string
@@ -139,6 +157,17 @@ export function ResultView() {
     if (!isFollowup) {
       setConversationId(null)
     }
+
+    if (session.mode === 'vision') {
+      await invoke('rerun_vision_action', {
+        action: overrides?.action ?? session.action,
+        targetLang: overrides?.targetLang ?? session.targetLang,
+        followup: overrides?.followup ?? null,
+        conversationId: isFollowup ? conversationId : null
+      })
+      return
+    }
+
     await invoke('trigger_toolbar_action', {
       req: {
         action: overrides?.action ?? session.action,
@@ -153,14 +182,25 @@ export function ResultView() {
   }
 
   const toggleSpeak = (target: 'source' | 'result', text: string) => {
-    if (speakingTarget === target) {
+    if (speakingTarget === target || speakingLoading === target) {
       stopSpeaking()
       setSpeakingTarget(null)
+      setSpeakingLoading(null)
       return
     }
     speakText(text, {
-      onStart: () => setSpeakingTarget(target),
-      onEnd: () => setSpeakingTarget((prev) => (prev === target ? null : prev))
+      onLoading: () => {
+        setSpeakingTarget(null)
+        setSpeakingLoading(target)
+      },
+      onStart: () => {
+        setSpeakingLoading((prev) => (prev === target ? null : prev))
+        setSpeakingTarget(target)
+      },
+      onEnd: () => {
+        setSpeakingLoading((prev) => (prev === target ? null : prev))
+        setSpeakingTarget((prev) => (prev === target ? null : prev))
+      }
     })
   }
 
@@ -190,13 +230,19 @@ export function ResultView() {
     await rerun({ followup: q })
   }
 
+  const renderSpeakIcon = (target: 'source' | 'result', size: number) => {
+    if (speakingLoading === target) return <Loader2 size={size} className="spin" />
+    if (speakingTarget === target) return <VolumeX size={size} />
+    return <Volume2 size={size} />
+  }
+
   return (
     <div className="result-shell">
       <div className="result-card">
         {/* Draggable compact top bar */}
         <div className="result-header" data-tauri-drag-region>
           <div className="result-tabs">
-            {RESULT_TABS.map((t) => (
+            {tabs.map((t) => (
               <button
                 key={t.id}
                 type="button"
@@ -209,7 +255,7 @@ export function ResultView() {
           </div>
 
           <div className="result-tools">
-            {session?.action === 'translate' && (
+            {showLangSelect && session && (
               <select
                 className="lang-select"
                 value={session.targetLang}
@@ -222,6 +268,17 @@ export function ResultView() {
                   </option>
                 ))}
               </select>
+            )}
+
+            {isVision && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => void invoke('start_screen_capture', { hideSettings: false })}
+                title="重新框选截图"
+              >
+                <ScanText size={14} />
+              </button>
             )}
 
             <button
@@ -238,6 +295,7 @@ export function ResultView() {
               onClick={() => {
                 stopSpeaking()
                 setSpeakingTarget(null)
+                setSpeakingLoading(null)
                 void invoke('hide_result_window')
               }}
               title="关闭 (Esc)"
@@ -247,8 +305,29 @@ export function ResultView() {
           </div>
         </div>
 
-        {/* Collapsible source text bar with inline speaker button right next to the word/text */}
-        {session?.text && (
+        {/* Vision thumbnail bar when in screenshot OCR mode */}
+        {isVision && session?.imageDataUrl && (
+          <div className={`vision-thumb-strip ${thumbExpanded ? 'expanded' : ''}`}>
+            <div className="vision-thumb-row" onClick={() => setThumbExpanded((v) => !v)}>
+              <img src={session.imageDataUrl} alt="已框选截图" className="vision-thumb-img" />
+              <span className="vision-thumb-label">
+                <ImageIcon size={12} />
+                {thumbExpanded ? '点击收起截图预览' : '已框选截图 · 点击展开大图'}
+              </span>
+              <span className="icon-btn" aria-hidden="true">
+                {thumbExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              </span>
+            </div>
+            {thumbExpanded && (
+              <div className="vision-thumb-large">
+                <img src={session.imageDataUrl} alt="截图原图预览" />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible source text bar with inline Doubao neural TTS speaker */}
+        {!isVision && session?.text && (
           <div className={`source-strip ${sourceExpanded ? 'expanded' : ''}`}>
             <span
               className="source-text"
@@ -260,14 +339,20 @@ export function ResultView() {
             <div className="source-actions">
               <button
                 type="button"
-                className={`icon-btn ${speakingTarget === 'source' ? 'active' : ''}`}
+                className={`icon-btn ${speakingTarget === 'source' || speakingLoading === 'source' ? 'active' : ''}`}
                 onClick={(e) => {
                   e.stopPropagation()
                   toggleSpeak('source', session.text)
                 }}
-                title={speakingTarget === 'source' ? '停止朗读' : '朗读原文 / 单词发音'}
+                title={
+                  speakingLoading === 'source'
+                    ? '正在合成豆包语音…'
+                    : speakingTarget === 'source'
+                      ? '停止朗读'
+                      : '豆包语音朗读原文 / 单词发音'
+                }
               >
-                {speakingTarget === 'source' ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                {renderSpeakIcon('source', 14)}
               </button>
               {session.text.length > 34 && (
                 <button
@@ -338,18 +423,18 @@ export function ResultView() {
           ) : (
             <div className="loading-state">
               <Loader2 size={15} className="spin" />
-              <span>{statusHint || '正在思考…'}</span>
+              <span>{statusHint || (isVision ? '豆包正在识图解析…' : '正在思考…')}</span>
             </div>
           )}
         </div>
 
-        {/* Footer with quick follow-up + channel badge + copy / replace */}
+        {/* Footer with quick follow-up + channel badge + Doubao neural TTS + copy / replace */}
         <div className="result-footer">
           <form className="followup-row" onSubmit={(e) => void handleFollowupSubmit(e)}>
             <input
               type="text"
               className="followup-input"
-              placeholder="针对这段内容追问一句… (Enter)"
+              placeholder={isVision ? '针对这张截图继续追问… (Enter)' : '针对这段内容追问一句… (Enter)'}
               value={followup}
               onChange={(e) => setFollowup(e.target.value)}
             />
@@ -372,12 +457,18 @@ export function ResultView() {
             <div className="footer-btns">
               <button
                 type="button"
-                className={`icon-btn ${speakingTarget === 'result' ? 'active' : ''}`}
+                className={`icon-btn ${speakingTarget === 'result' || speakingLoading === 'result' ? 'active' : ''}`}
                 onClick={() => toggleSpeak('result', content)}
                 disabled={!content.trim()}
-                title={speakingTarget === 'result' ? '停止朗读译文' : '朗读结果'}
+                title={
+                  speakingLoading === 'result'
+                    ? '正在合成豆包语音…'
+                    : speakingTarget === 'result'
+                      ? '停止朗读译文'
+                      : '豆包语音朗读结果'
+                }
               >
-                {speakingTarget === 'result' ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                {renderSpeakIcon('result', 13)}
               </button>
               <button
                 type="button"
@@ -398,7 +489,7 @@ export function ResultView() {
                 {copied ? <Check size={12} /> : <Copy size={12} />}
                 {copied ? '已复制' : '复制'}
               </button>
-              {session?.editable && (
+              {!isVision && session?.editable && (
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"

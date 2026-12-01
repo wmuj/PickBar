@@ -79,6 +79,7 @@ export function ToolbarView() {
         setSpeaking(false)
       } else {
         speakText(selection.text, {
+          onLoading: () => setSpeaking(true),
           onStart: () => setSpeaking(true),
           onEnd: () => setSpeaking(false)
         })

@@ -12,11 +12,14 @@ import {
   Power,
   QrCode,
   RefreshCw,
+  ScanText,
   Sliders,
   Sparkles,
   Trash2,
+  Volume2,
   X
 } from 'lucide-react'
+import { speakText } from '../lib/speech'
 import {
   ALL_ACTIONS,
   AppConfig,
@@ -25,6 +28,7 @@ import {
   PlatformInfo,
   QrLoginEvent,
   TARGET_LANGUAGES,
+  TTS_VOICES,
   applyResolvedTheme
 } from '../types'
 
@@ -152,6 +156,15 @@ export function SettingsView() {
         </div>
         <div className="btn-row" style={{ alignItems: 'center' }}>
           {savingMsg && <span className="pill-badge ok">{savingMsg}</span>}
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void invoke('start_screen_capture', { hideSettings: true })}
+            title={`立即框选屏幕识图翻译 / OCR (${config.captureShortcut || 'Alt+S'})`}
+          >
+            <ScanText size={13} />
+            截图识图
+          </button>
           <button
             type="button"
             className="btn btn-danger btn-sm"
@@ -511,6 +524,55 @@ export function SettingsView() {
               value={config.shortcut}
               onChange={(e) => void patchConfig({ ...config, shortcut: e.target.value })}
             />
+          </div>
+
+          <div className="field-row">
+            <div>
+              <div className="field-label">截图识图 / OCR 快捷键</div>
+              <div className="field-desc">全局任意界面按下即可框选图片文字，直连豆包多模态翻译与提取（0 后台常驻）</div>
+            </div>
+            <input
+              type="text"
+              className="text-input"
+              style={{ width: 120, textAlign: 'center' }}
+              value={config.captureShortcut || 'Alt+S'}
+              onChange={(e) => void patchConfig({ ...config, captureShortcut: e.target.value })}
+            />
+          </div>
+
+          <div className="field-row">
+            <div>
+              <div className="field-label">豆包语音朗读音色</div>
+              <div className="field-desc">直连豆包云端神经语音（英文单词自动切原生英音，离线自动回退系统朗读）</div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <select
+                className="select-input"
+                value={config.ttsVoice || 'auto'}
+                onChange={(e) => void patchConfig({ ...config, ttsVoice: e.target.value })}
+              >
+                {TTS_VOICES.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() =>
+                  speakText(
+                    config.ttsVoice === 'en_male'
+                      ? 'PickBar native voice preview, crisp and natural.'
+                      : '你好，这是轻划豆包原生语音试听，Pronunciation check.'
+                  )
+                }
+                title="试听当前豆包神经语音音色"
+              >
+                <Volume2 size={13} />
+                试听
+              </button>
+            </div>
           </div>
 
           <div className="field-row">

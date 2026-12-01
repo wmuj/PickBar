@@ -14,10 +14,20 @@ export interface AppConfig {
   defaultTargetLang: string
   theme: 'system' | 'light' | 'dark'
   shortcut: string
+  captureShortcut: string
+  ttsVoice: string
   autoLaunch: boolean
   enabledActions: string[]
   excludedApps: string[]
   openai: OpenAiConfig
+}
+
+export interface ScreenCaptureSession {
+  originX: number
+  originY: number
+  width: number
+  height: number
+  previewDataUrl: string
 }
 
 export interface DoubaoStatus {
@@ -45,11 +55,13 @@ export interface SelectionPayload {
 
 export interface ResultOpenPayload {
   requestId: string
+  mode?: 'text' | 'vision'
   action: string
   text: string
   targetLang: string
   editable: boolean
   isWord: boolean
+  imageDataUrl?: string | null
 }
 
 export interface StreamEventPayload {
@@ -93,6 +105,17 @@ export const TARGET_LANGUAGES = [
   { code: 'ko', label: '한국어' },
   { code: 'fr', label: 'Français' },
   { code: 'de', label: 'Deutsch' }
+]
+
+export const TTS_VOICES = [
+  { id: 'auto', label: '智能中英（女声 · 推荐）' },
+  { id: 'taozi', label: '豆包桃子（温柔女声）' },
+  { id: 'shuangkuai', label: '豆包爽快（干练女声）' },
+  { id: 'tianmei', label: '豆包甜美（清甜女声）' },
+  { id: 'qingche', label: '豆包清澈（播音女声）' },
+  { id: 'yangguang', label: '豆包阳光（清爽男声）' },
+  { id: 'chenwen', label: '豆包沉稳（磁性男声）' },
+  { id: 'en_male', label: '英文男声（Adam · 英文专用）' }
 ]
 
 export function applyResolvedTheme(resolved: string) {

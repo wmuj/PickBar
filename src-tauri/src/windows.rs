@@ -282,3 +282,56 @@ pub fn open_settings_window(app: &AppHandle) {
         }
     });
 }
+
+/// Position and show the fullscreen screenshot selection overlay across the full virtual desktop
+/// (exact physical coordinates, topmost above taskbar, zero DPI drift).
+pub fn position_capture_window(
+    app: &AppHandle,
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = app_handle.get_webview_window("capture") else {
+            return;
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW,
+            };
+
+            if let Ok(raw) = win.hwnd() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(raw.0),
+                        HWND_TOPMOST,
+                        origin_x,
+                        origin_y,
+                        width as i32,
+                        height as i32,
+                        SWP_SHOWWINDOW,
+                    );
+                }
+            } else {
+                let _ = win.set_position(PhysicalPosition::new(origin_x, origin_y));
+                let _ = win.set_size(PhysicalSize::new(width, height));
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = win.set_position(PhysicalPosition::new(origin_x, origin_y));
+            let _ = win.set_size(PhysicalSize::new(width, height));
+            let _ = win.set_always_on_top(true);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    });
+}

@@ -52,6 +52,14 @@ impl Default for OpenAiConfig {
     }
 }
 
+fn default_capture_shortcut() -> String {
+    "Alt+S".to_string()
+}
+
+fn default_tts_voice() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -61,6 +69,10 @@ pub struct AppConfig {
     pub default_target_lang: String,
     pub theme: String,
     pub shortcut: String,
+    #[serde(default = "default_capture_shortcut")]
+    pub capture_shortcut: String,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
     pub auto_launch: bool,
     pub enabled_actions: Vec<String>,
     pub excluded_apps: Vec<String>,
@@ -76,6 +88,8 @@ impl Default for AppConfig {
             default_target_lang: "auto".to_string(),
             theme: "system".to_string(),
             shortcut: "Alt+D".to_string(),
+            capture_shortcut: default_capture_shortcut(),
+            tts_voice: default_tts_voice(),
             auto_launch: false,
             enabled_actions: vec![
                 "translate".to_string(),

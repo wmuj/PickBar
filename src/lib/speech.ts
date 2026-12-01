@@ -1,9 +1,14 @@
+import { invoke } from '@tauri-apps/api/core'
+
 /**
- * Zero-bloat cross-platform TTS speech helper using native WebView2 / WKWebView SpeechSynthesis.
- * Automatically picks a natural voice matching Chinese / English / Japanese / Korean text.
+ * Doubao Native Neural TTS (wss://ws-samantha.doubao.com -> ADTS AAC) with instant LRU caching
+ * and seamless offline WebView SpeechSynthesis fallback when not logged into Doubao.
  */
 
 let currentUtterance: SpeechSynthesisUtterance | null = null
+let currentAudio: HTMLAudioElement | null = null
+let currentBlobUrl: string | null = null
+let playSeq = 0
 
 function detectSpeechLang(text: string): string {
   let cjk = 0
@@ -32,50 +37,124 @@ function pickBestVoice(lang: string): SpeechSynthesisVoice | null {
   const matched = voices.filter((v) => v.lang.toLowerCase().startsWith(prefix))
   if (!matched.length) return null
 
-  // Prefer natural neural / online voices when available
   const preferred = matched.find((v) =>
     /xiaoxiao|yunxi|aria|jenny|natural|neural|tingting|samantha/i.test(v.name)
   )
   return preferred || matched[0]
 }
 
+function cleanupAudio() {
+  if (currentAudio) {
+    try {
+      currentAudio.onplaying = null
+      currentAudio.onended = null
+      currentAudio.onerror = null
+      currentAudio.pause()
+      currentAudio.src = ''
+    } catch {
+      // ignore
+    }
+    currentAudio = null
+  }
+  if (currentBlobUrl) {
+    URL.revokeObjectURL(currentBlobUrl)
+    currentBlobUrl = null
+  }
+}
+
 export function stopSpeaking() {
+  playSeq++
+  cleanupAudio()
   if (typeof window !== 'undefined' && window.speechSynthesis) {
     window.speechSynthesis.cancel()
   }
   currentUtterance = null
 }
 
-export function speakText(
-  text: string,
+function fallbackSpeechSynthesis(
+  cleaned: string,
+  seq: number,
   callbacks?: { onStart?: () => void; onEnd?: () => void }
-): boolean {
-  const cleaned = text.trim().replace(/[*#`>_~]/g, ' ')
-  if (!cleaned || typeof window === 'undefined' || !window.speechSynthesis) {
+) {
+  if (seq !== playSeq) return
+  if (typeof window === 'undefined' || !window.speechSynthesis) {
     callbacks?.onEnd?.()
-    return false
+    return
   }
-
-  stopSpeaking()
-
   const lang = detectSpeechLang(cleaned)
-  const utter = new SpeechSynthesisUtterance(cleaned.slice(0, 1500))
+  const utter = new SpeechSynthesisUtterance(cleaned.slice(0, 1200))
   utter.lang = lang
   utter.rate = lang.startsWith('en') ? 0.98 : 1.05
   const voice = pickBestVoice(lang)
   if (voice) utter.voice = voice
 
-  utter.onstart = () => callbacks?.onStart?.()
+  utter.onstart = () => {
+    if (seq === playSeq) callbacks?.onStart?.()
+  }
   utter.onend = () => {
     if (currentUtterance === utter) currentUtterance = null
-    callbacks?.onEnd?.()
+    if (seq === playSeq) callbacks?.onEnd?.()
   }
   utter.onerror = () => {
     if (currentUtterance === utter) currentUtterance = null
-    callbacks?.onEnd?.()
+    if (seq === playSeq) callbacks?.onEnd?.()
   }
 
   currentUtterance = utter
   window.speechSynthesis.speak(utter)
+}
+
+function base64ToBlobUrl(b64: string, mime: string): string {
+  const binary = atob(b64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: mime }))
+}
+
+export function speakText(
+  text: string,
+  callbacks?: { onLoading?: () => void; onStart?: () => void; onEnd?: () => void }
+): boolean {
+  const cleaned = text.trim().replace(/[*#`>_~]/g, ' ').replace(/\s+/g, ' ')
+  if (!cleaned || typeof window === 'undefined') {
+    callbacks?.onEnd?.()
+    return false
+  }
+
+  stopSpeaking()
+  const seq = playSeq
+  callbacks?.onLoading?.()
+
+  void (async () => {
+    try {
+      const b64Aac = await invoke<string>('synthesize_speech', { text: cleaned })
+      if (seq !== playSeq) return
+
+      const blobUrl = base64ToBlobUrl(b64Aac, 'audio/aac')
+      const audio = new Audio(blobUrl)
+      currentAudio = audio
+      currentBlobUrl = blobUrl
+
+      audio.onplaying = () => {
+        if (seq === playSeq) callbacks?.onStart?.()
+      }
+      audio.onended = () => {
+        if (currentAudio === audio) cleanupAudio()
+        if (seq === playSeq) callbacks?.onEnd?.()
+      }
+      audio.onerror = () => {
+        if (currentAudio === audio) cleanupAudio()
+        fallbackSpeechSynthesis(cleaned, seq, callbacks)
+      }
+
+      await audio.play()
+    } catch {
+      cleanupAudio()
+      fallbackSpeechSynthesis(cleaned, seq, callbacks)
+    }
+  })()
+
   return true
 }

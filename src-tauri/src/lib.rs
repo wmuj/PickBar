@@ -1,16 +1,19 @@
 mod config;
 mod doubao;
 mod prompts;
+mod screenshot;
 mod selection;
+mod tts;
 mod windows;
 
 use config::{load_config, load_doubao_session, save_config, AppConfig, DoubaoStatus};
 use doubao::{
     cancel_login_window, logout_doubao, open_captcha_window, open_login_window, probe_doubao,
-    reveal_login_window, run_ai_stream, spawn_worker_idle_watchdog, DoubaoRuntime, QrLoginEvent,
-    WorkerChunkMsg,
+    reveal_login_window, run_ai_stream, run_vision_stream, spawn_worker_idle_watchdog,
+    CachedVisionImage, DoubaoRuntime, QrLoginEvent, WorkerChunkMsg,
 };
 use prompts::resolve_target_language;
+use screenshot::{capture_virtual_screen, crop_session_region, ScreenCaptureSession};
 use selection::{
     capture_selection_now, has_accessibility_permission, paste_replacement, start_listener,
     stop_listener, SelectionControl, SelectionPayload, SelectionSignal,
@@ -22,9 +25,10 @@ use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Listener, Manager, State};
+use tauri::{AppHandle, Emitter, Listener, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tts::synthesize_doubao_tts;
 use uuid::Uuid;
 
 pub struct AppState {
@@ -32,6 +36,7 @@ pub struct AppState {
     pub doubao: Arc<DoubaoRuntime>,
     pub selection_ctrl: Arc<SelectionControl>,
     pub last_selection: Mutex<Option<SelectionPayload>>,
+    pub active_capture: Mutex<Option<ScreenCaptureSession>>,
     pub result_pinned: AtomicBool,
     pub is_quitting: AtomicBool,
     pub tray_enabled_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
@@ -53,11 +58,13 @@ pub struct RunActionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ResultOpenPayload {
     pub request_id: String,
+    pub mode: String, // "text" | "vision"
     pub action: String,
     pub text: String,
     pub target_lang: String,
     pub editable: bool,
     pub is_word: bool,
+    pub image_data_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -78,7 +85,14 @@ pub fn quit_pickbar(app: &AppHandle) {
     // 2. Destroy all windows cleanly on the main thread
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        for label in ["doubao-worker", "doubao-login", "toolbar", "result", "settings"] {
+        for label in [
+            "capture",
+            "doubao-worker",
+            "doubao-login",
+            "toolbar",
+            "result",
+            "settings",
+        ] {
             if let Some(w) = app_handle.get_webview_window(label) {
                 let _ = w.destroy();
             }
@@ -135,6 +149,10 @@ fn update_config(
 
     if old.shortcut != next.shortcut {
         let _ = register_manual_shortcut(&app, &old.shortcut, &next.shortcut);
+    }
+
+    if old.capture_shortcut != next.capture_shortcut {
+        let _ = register_capture_shortcut(&app, &old.capture_shortcut, &next.capture_shortcut);
     }
 
     *state.config.lock().unwrap() = next.clone();
@@ -307,11 +325,13 @@ fn trigger_toolbar_action(
 
     let open_payload = ResultOpenPayload {
         request_id: request_id.clone(),
+        mode: "text".to_string(),
         action: req.action.clone(),
         text: req.text.clone(),
         target_lang: target_lang.clone(),
         editable,
         is_word,
+        image_data_url: None,
     };
     let _ = app.emit("result:open", open_payload);
 
@@ -332,6 +352,205 @@ fn trigger_toolbar_action(
             req.followup,
             conv_id,
             bypass_cache,
+        )
+        .await;
+    });
+
+    Ok(request_id)
+}
+
+#[tauri::command]
+async fn synthesize_speech(state: State<'_, AppState>, text: String) -> Result<String, String> {
+    let session = state.doubao.session.lock().unwrap().clone();
+    let voice_pref = state.config.lock().unwrap().tts_voice.clone();
+    synthesize_doubao_tts(&session, &state.doubao.tts_cache, &text, &voice_pref).await
+}
+
+#[tauri::command]
+async fn start_screen_capture(
+    app: AppHandle,
+    hide_settings: Option<bool>,
+) -> Result<(), String> {
+    if hide_settings.unwrap_or(false) {
+        let app_hide = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = app_hide.get_webview_window("settings") {
+                let _ = w.hide();
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+    tokio::task::spawn_blocking(move || open_capture_overlay(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_capture_session(state: State<'_, AppState>) -> Option<ScreenCaptureSession> {
+    state.active_capture.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn show_capture_window(app: AppHandle, state: State<'_, AppState>) {
+    let bounds = state
+        .active_capture
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| (s.origin_x, s.origin_y, s.width, s.height));
+    if let Some((ox, oy, w, h)) = bounds {
+        windows::position_capture_window(&app, ox, oy, w, h);
+    }
+}
+
+#[tauri::command]
+fn cancel_screen_capture(app: AppHandle, state: State<'_, AppState>) {
+    *state.active_capture.lock().unwrap() = None;
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_handle.get_webview_window("capture") {
+            let _ = w.destroy();
+        }
+    });
+}
+
+#[tauri::command]
+fn submit_screen_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    action: String,
+    anchor_x: i32,
+    anchor_y: i32,
+) -> Result<String, String> {
+    let sess = state
+        .active_capture
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| "截图会话已过期，请重新截图".to_string())?;
+
+    let cropped = crop_session_region(&sess, x, y, width, height)?;
+
+    // Destroy temporary capture overlay immediately -> 0 idle RAM
+    let app_destroy = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = app_destroy.get_webview_window("capture") {
+            let _ = w.destroy();
+        }
+    });
+
+    *state.doubao.last_vision.lock().unwrap() = Some(CachedVisionImage {
+        png_bytes: cropped.png_bytes,
+        data_url: cropped.data_url.clone(),
+        width: cropped.width,
+        height: cropped.height,
+        uploaded_uri: None,
+        uploaded_cdn_url: None,
+    });
+
+    let cfg = state.config.lock().unwrap().clone();
+    windows::apply_theme_to_all_windows(&app, &cfg.theme);
+
+    let target_lang = if cfg.default_target_lang == "auto" {
+        "zh".to_string()
+    } else {
+        cfg.default_target_lang.clone()
+    };
+    let request_id = Uuid::new_v4().to_string();
+
+    windows::position_near_cursor(&app, "result", anchor_x, anchor_y, 480.0, 420.0, false, true);
+
+    let open_payload = ResultOpenPayload {
+        request_id: request_id.clone(),
+        mode: "vision".to_string(),
+        action: action.clone(),
+        text: String::new(),
+        target_lang: target_lang.clone(),
+        editable: false,
+        is_word: false,
+        image_data_url: Some(cropped.data_url),
+    };
+    let _ = app.emit("result:open", open_payload);
+
+    let app_clone = app.clone();
+    let rt_clone = state.doubao.clone();
+    let req_id_clone = request_id.clone();
+    tauri::async_runtime::spawn(async move {
+        run_vision_stream(
+            app_clone,
+            rt_clone,
+            cfg,
+            req_id_clone,
+            action,
+            target_lang,
+            None,
+            None,
+        )
+        .await;
+    });
+
+    Ok(request_id)
+}
+
+#[tauri::command]
+fn rerun_vision_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    target_lang: Option<String>,
+    followup: Option<String>,
+    conversation_id: Option<String>,
+) -> Result<String, String> {
+    let data_url = state
+        .doubao
+        .last_vision
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|v| v.data_url.clone())
+        .ok_or_else(|| "没有可用的截图缓存，请重新按快捷键截图".to_string())?;
+
+    let cfg = state.config.lock().unwrap().clone();
+    let resolved_lang = target_lang
+        .filter(|s| !s.trim().is_empty() && s != "auto")
+        .unwrap_or_else(|| {
+            if cfg.default_target_lang == "auto" {
+                "zh".to_string()
+            } else {
+                cfg.default_target_lang.clone()
+            }
+        });
+    let request_id = Uuid::new_v4().to_string();
+
+    let open_payload = ResultOpenPayload {
+        request_id: request_id.clone(),
+        mode: "vision".to_string(),
+        action: action.clone(),
+        text: String::new(),
+        target_lang: resolved_lang.clone(),
+        editable: false,
+        is_word: false,
+        image_data_url: Some(data_url),
+    };
+    let _ = app.emit("result:open", open_payload);
+
+    let app_clone = app.clone();
+    let rt_clone = state.doubao.clone();
+    let req_id_clone = request_id.clone();
+    tauri::async_runtime::spawn(async move {
+        run_vision_stream(
+            app_clone,
+            rt_clone,
+            cfg,
+            req_id_clone,
+            action,
+            resolved_lang,
+            followup,
+            conversation_id,
         )
         .await;
     });
@@ -411,6 +630,51 @@ fn get_latest_selection(state: State<'_, AppState>) -> Option<SelectionPayload> 
 // Helper routines
 // ---------------------------------------------------------------------------
 
+fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
+    windows::hide_toolbar(app);
+    windows::hide_result(app);
+
+    if let Some(existing) = app.get_webview_window("capture") {
+        let _ = existing.destroy();
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // Brief pause so floating toolbar/result windows disappear from the desktop screenshot
+    std::thread::sleep(Duration::from_millis(70));
+
+    let sess = capture_virtual_screen()?;
+    let (ox, oy, w, h) = (sess.origin_x, sess.origin_y, sess.width, sess.height);
+    *app.state::<AppState>().active_capture.lock().unwrap() = Some(sess);
+
+    WebviewWindowBuilder::new(
+        app,
+        "capture",
+        WebviewUrl::App("index.html?view=capture".into()),
+    )
+    .title("轻划 · 截图识图")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("无法打开截图遮罩窗: {}", e))?;
+
+    // Safety fallback in case CaptureView img onLoad fires before IPC listener is ready
+    let app_fb = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        if let Some(win) = app_fb.get_webview_window("capture") {
+            if !win.is_visible().unwrap_or(false) {
+                windows::position_capture_window(&app_fb, ox, oy, w, h);
+            }
+        }
+    });
+
+    Ok(())
+}
+
 fn present_toolbar_for_selection(app: &AppHandle, payload: SelectionPayload) {
     let state = app.state::<AppState>();
     let cfg = state.config.lock().unwrap().clone();
@@ -465,6 +729,27 @@ fn register_manual_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<()
     .map_err(|e| format!("注册快捷键 {} 失败: {}", trimmed, e))
 }
 
+fn register_capture_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    if !old.trim().is_empty() {
+        let _ = gs.unregister(old);
+    }
+    let trimmed = next.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let app_handle = app.clone();
+    gs.on_shortcut(trimmed, move |_app, _shortcut, event| {
+        if event.state() == ShortcutState::Pressed {
+            let h = app_handle.clone();
+            std::thread::spawn(move || {
+                let _ = open_capture_overlay(&h);
+            });
+        }
+    })
+    .map_err(|e| format!("注册截图快捷键 {} 失败: {}", trimmed, e))
+}
+
 fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     let toggle_item = CheckMenuItem::with_id(
         app,
@@ -474,6 +759,13 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
         initial_enabled,
         None::<&str>,
     )?;
+    let capture_item = MenuItem::with_id(
+        app,
+        "capture_ocr",
+        "截图识图 / OCR (Alt+S)",
+        true,
+        None::<&str>,
+    )?;
     let login_item = MenuItem::with_id(app, "doubao_login", "扫码登录豆包账号", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "open_settings", "偏好设置", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -481,7 +773,14 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
 
     let menu = Menu::with_items(
         app,
-        &[&toggle_item, &login_item, &settings_item, &sep, &quit_item],
+        &[
+            &toggle_item,
+            &capture_item,
+            &login_item,
+            &settings_item,
+            &sep,
+            &quit_item,
+        ],
     )?;
 
     *app.state::<AppState>().tray_enabled_item.lock().unwrap() = Some(toggle_item);
@@ -509,6 +808,13 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
                 }
                 *state.config.lock().unwrap() = cfg.clone();
                 let _ = app.emit("config:changed", &cfg);
+            }
+            "capture_ocr" => {
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let _ = open_capture_overlay(&app_handle);
+                });
             }
             "doubao_login" => {
                 let app_handle = app.clone();
@@ -576,6 +882,7 @@ pub fn run() {
                 doubao: doubao_rt.clone(),
                 selection_ctrl: selection_ctrl.clone(),
                 last_selection: Mutex::new(None),
+                active_capture: Mutex::new(None),
                 result_pinned: AtomicBool::new(false),
                 is_quitting: AtomicBool::new(false),
                 tray_enabled_item: Mutex::new(None),
@@ -612,8 +919,11 @@ pub fn run() {
             // Setup tray icon & menu
             setup_tray(&handle, cfg.enabled)?;
 
-            // Register fallback manual shortcut
+            // Register fallback manual shortcut & screenshot OCR shortcut
             let _ = register_manual_shortcut(&handle, "", &cfg.shortcut);
+            if cfg.capture_shortcut.trim() != cfg.shortcut.trim() {
+                let _ = register_capture_shortcut(&handle, "", &cfg.capture_shortcut);
+            }
 
             // Start idle watchdog for on-demand signing worker (auto-destroys after 90s idle)
             spawn_worker_idle_watchdog(handle.clone(), doubao_rt.clone());
@@ -654,16 +964,27 @@ pub fn run() {
             let app_for_sel = handle.clone();
             start_listener(
                 selection_ctrl,
-                Arc::new(move |signal| match signal {
-                    SelectionSignal::Selected(payload) => {
-                        present_toolbar_for_selection(&app_for_sel, payload);
+                Arc::new(move |signal| {
+                    if app_for_sel
+                        .state::<AppState>()
+                        .active_capture
+                        .lock()
+                        .unwrap()
+                        .is_some()
+                    {
+                        return;
                     }
-                    SelectionSignal::OutsideClick => {
-                        windows::hide_toolbar(&app_for_sel);
-                        let st = app_for_sel.state::<AppState>();
-                        if !st.result_pinned.load(Ordering::SeqCst) {
-                            windows::hide_result(&app_for_sel);
-                            st.doubao.cancel_current_stream();
+                    match signal {
+                        SelectionSignal::Selected(payload) => {
+                            present_toolbar_for_selection(&app_for_sel, payload);
+                        }
+                        SelectionSignal::OutsideClick => {
+                            windows::hide_toolbar(&app_for_sel);
+                            let st = app_for_sel.state::<AppState>();
+                            if !st.result_pinned.load(Ordering::SeqCst) {
+                                windows::hide_result(&app_for_sel);
+                                st.doubao.cancel_current_stream();
+                            }
                         }
                     }
                 }),
@@ -695,6 +1016,13 @@ pub fn run() {
             doubao_report_meta,
             doubao_worker_chunk,
             trigger_toolbar_action,
+            synthesize_speech,
+            start_screen_capture,
+            get_capture_session,
+            show_capture_window,
+            cancel_screen_capture,
+            submit_screen_capture,
+            rerun_vision_action,
             cancel_ai_stream,
             set_result_pinned,
             hide_toolbar_window,
