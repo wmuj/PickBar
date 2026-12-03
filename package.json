@@ -1,6 +1,6 @@
 {
   "name": "pickbar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "轻划 PickBar — 超轻量跨平台 AI 划词工具栏（Windows / macOS），Tauri v2 构建，支持豆包扫码即销毁零浏览器常驻与自定义 OpenAI API。",
   "private": true,
   "type": "module",

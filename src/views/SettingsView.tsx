@@ -3,32 +3,45 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import {
   Activity,
+  BookMarked,
   CheckCircle2,
+  ClipboardCopy,
+  Copy,
   Cpu,
+  Download,
   ExternalLink,
   KeyRound,
+  Keyboard,
   Loader2,
   LogOut,
+  Plus,
   Power,
   QrCode,
   RefreshCw,
   ScanText,
+  Search,
+  ShieldBan,
   Sliders,
   Sparkles,
+  Star,
+  Stethoscope,
   Trash2,
   Volume2,
   X
 } from 'lucide-react'
+import { ShortcutRecorder } from '../components/ShortcutRecorder'
 import { speakText } from '../lib/speech'
 import {
   ALL_ACTIONS,
   AppConfig,
   DoubaoStatus,
   DoubaoTransport,
+  HistoryItem,
   PlatformInfo,
   QrLoginEvent,
   TARGET_LANGUAGES,
   TTS_VOICES,
+  UpdateCheckResult,
   applyResolvedTheme
 } from '../types'
 
@@ -55,7 +68,17 @@ const OPENAI_PRESETS = [
   }
 ]
 
+const COMMON_EXCLUDED_PRESETS = [
+  'Photoshop.exe',
+  'WindowsTerminal.exe',
+  'mstsc.exe',
+  'obs64.exe',
+  'WeChat.exe',
+  'League of Legends.exe'
+]
+
 export function SettingsView() {
+  const [activeTab, setActiveTab] = useState<'general' | 'history'>('general')
   const [config, setConfig] = useState<AppConfig | null>(null)
   const [doubao, setDoubao] = useState<DoubaoStatus | null>(null)
   const [platform, setPlatform] = useState<PlatformInfo | null>(null)
@@ -64,6 +87,28 @@ export function SettingsView() {
   const [savingMsg, setSavingMsg] = useState('')
   const [qrState, setQrState] = useState<QrLoginEvent>({ stage: 'idle', dataUrl: null, hint: '' })
 
+  // Blacklist input
+  const [newExcluded, setNewExcluded] = useState('')
+
+  // Diagnostics & update check
+  const [diagMsg, setDiagMsg] = useState('')
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+
+  // History & vocabulary state
+  const [historyList, setHistoryList] = useState<HistoryItem[]>([])
+  const [historyQuery, setHistoryQuery] = useState('')
+  const [starredOnly, setStarredOnly] = useState(false)
+  const [historyNotice, setHistoryNotice] = useState('')
+
+  const loadHistory = async (q = historyQuery, onlyStar = starredOnly) => {
+    const items = await invoke<HistoryItem[]>('list_history', {
+      query: q || null,
+      starredOnly: onlyStar,
+      limit: 200
+    })
+    setHistoryList(items)
+  }
+
   useEffect(() => {
     document.body.className = 'view-settings'
 
@@ -71,6 +116,7 @@ export function SettingsView() {
     invoke<string>('get_effective_theme').then(applyResolvedTheme)
     invoke<DoubaoStatus>('get_doubao_status').then(setDoubao)
     invoke<PlatformInfo>('get_platform_info').then(setPlatform)
+    void loadHistory('', false)
 
     const unCfg = listen<AppConfig>('config:changed', (ev) => {
       setConfig(ev.payload)
@@ -80,6 +126,9 @@ export function SettingsView() {
     })
     const unDb = listen<DoubaoStatus>('doubao:status-changed', (ev) => {
       setDoubao(ev.payload)
+    })
+    const unHist = listen<number>('history:changed', () => {
+      void loadHistory()
     })
     const unQr = listen<QrLoginEvent>('doubao:qr-update', (ev) => {
       setQrState(ev.payload)
@@ -95,9 +144,14 @@ export function SettingsView() {
       unCfg.then((f) => f())
       unTheme.then((f) => f())
       unDb.then((f) => f())
+      unHist.then((f) => f())
       unQr.then((f) => f())
     }
   }, [])
+
+  useEffect(() => {
+    void loadHistory(historyQuery, starredOnly)
+  }, [historyQuery, starredOnly])
 
   const patchConfig = async (next: AppConfig) => {
     setConfig(next)
@@ -121,6 +175,26 @@ export function SettingsView() {
     void patchConfig({ ...config, enabledActions: nextActions })
   }
 
+  const addExcludedApp = (rawName: string) => {
+    if (!config) return
+    const name = rawName.trim()
+    if (!name) return
+    if (config.excludedApps.some((x) => x.toLowerCase() === name.toLowerCase())) {
+      setNewExcluded('')
+      return
+    }
+    void patchConfig({ ...config, excludedApps: [...config.excludedApps, name] })
+    setNewExcluded('')
+  }
+
+  const removeExcludedApp = (name: string) => {
+    if (!config) return
+    void patchConfig({
+      ...config,
+      excludedApps: config.excludedApps.filter((x) => x !== name)
+    })
+  }
+
   const handleProbe = async () => {
     setProbing(true)
     setProbeResult(null)
@@ -140,6 +214,44 @@ export function SettingsView() {
     setProbeResult(null)
   }
 
+  const handleCopyDiag = async () => {
+    const report = await invoke<string>('get_diagnostic_report')
+    await invoke('copy_text', { text: report })
+    setDiagMsg('脱敏诊断报告已复制到剪贴板（不含 Cookie / Key / 原文）')
+    setTimeout(() => setDiagMsg(''), 2800)
+  }
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true)
+    setDiagMsg('')
+    try {
+      const res = await invoke<UpdateCheckResult>('check_for_updates', { repo: null })
+      if (res.hasUpdate) {
+        setDiagMsg(`发现新版本 ${res.latestVersion}（当前 v${res.currentVersion}）：${res.releaseUrl}`)
+      } else {
+        setDiagMsg(`当前已是最新版 v${res.currentVersion}。${res.notes || ''}`)
+      }
+    } catch (err) {
+      setDiagMsg(String(err))
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  const handleExport = async (format: 'anki_tsv' | 'markdown') => {
+    try {
+      await invoke<string>('export_history', { format, starredOnly })
+      setHistoryNotice(
+        format === 'anki_tsv'
+          ? '已复制 Anki TSV 到剪贴板（可直接粘贴导入 Anki）'
+          : '已复制 Markdown 笔记到剪贴板'
+      )
+      setTimeout(() => setHistoryNotice(''), 2400)
+    } catch (err) {
+      setHistoryNotice(String(err))
+    }
+  }
+
   if (!config) return null
 
   return (
@@ -151,7 +263,7 @@ export function SettingsView() {
           </div>
           <div>
             <div className="brand-title">轻划 · PickBar</div>
-            <div className="brand-sub">超轻量跨平台 AI 划词工具栏 · 扫码即销毁，0 后台浏览器常驻</div>
+            <div className="brand-sub">超轻量跨平台 AI 划词 / 识图 / 查词 · 关闭设置即销毁释放内存</div>
           </div>
         </div>
         <div className="btn-row" style={{ alignItems: 'center' }}>
@@ -159,11 +271,20 @@ export function SettingsView() {
           <button
             type="button"
             className="btn btn-sm"
+            onClick={() => void invoke('open_quick_input')}
+            title={`独立输入查词 (${config.inputShortcut || 'Alt+Q'})`}
+          >
+            <Keyboard size={13} />
+            查词
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
             onClick={() => void invoke('start_screen_capture', { hideSettings: true })}
             title={`立即框选屏幕识图翻译 / OCR (${config.captureShortcut || 'Alt+S'})`}
           >
             <ScanText size={13} />
-            截图识图
+            识图
           </button>
           <button
             type="button"
@@ -172,448 +293,685 @@ export function SettingsView() {
             title="彻底退出轻划 PickBar 后台进程"
           >
             <Power size={13} />
-            退出程序
+            退出
           </button>
         </div>
       </header>
 
-      <main className="settings-scroll">
-        {platform?.os === 'macos' && !platform.accessibilityTrusted && (
-          <div className="notice-banner">
-            <strong>macOS 权限提示：</strong>请前往「系统设置 → 隐私与安全性 → 辅助功能」勾选{' '}
-            <strong>PickBar</strong>，以启用全局自动划词取词。
-          </div>
-        )}
+      {/* Top navigation tabs */}
+      <div className="settings-nav-bar">
+        <button
+          type="button"
+          className={`settings-nav-btn ${activeTab === 'general' ? 'active' : ''}`}
+          onClick={() => setActiveTab('general')}
+        >
+          <Sliders size={13} />
+          偏好与引擎设置
+        </button>
+        <button
+          type="button"
+          className={`settings-nav-btn ${activeTab === 'history' ? 'active' : ''}`}
+          onClick={() => setActiveTab('history')}
+        >
+          <BookMarked size={13} />
+          历史与生词本 ({historyList.length})
+        </button>
+      </div>
 
-        {/* Section 1: AI Backend */}
-        <section className="card">
-          <div className="card-title-row">
-            <div className="card-title">
-              <Cpu size={15} />
-              AI 引擎通道
+      {activeTab === 'general' ? (
+        <main className="settings-scroll">
+          {platform?.os === 'macos' && !platform.accessibilityTrusted && (
+            <div className="notice-banner">
+              <strong>macOS 权限提示：</strong>请前往「系统设置 → 隐私与安全性 → 辅助功能」勾选{' '}
+              <strong>PickBar</strong>，以启用全局自动划词取词。
             </div>
-            {config.backend === 'doubao' && (
-              <span className={`pill-badge ${doubao?.loggedIn ? 'ok' : 'warn'}`}>
-                {doubao?.loggedIn
-                  ? doubao.workerWindowAlive
-                    ? '已登录 · 按需通道热态'
-                    : '已登录 · 0 后台浏览器'
-                  : '未登录豆包'}
-              </span>
-            )}
-          </div>
+          )}
 
-          <div className="segment">
-            <button
-              type="button"
-              className={`segment-btn ${config.backend === 'doubao' ? 'active' : ''}`}
-              onClick={() => void patchConfig({ ...config, backend: 'doubao' })}
-            >
-              豆包账号扫码（免 API Key）
-            </button>
-            <button
-              type="button"
-              className={`segment-btn ${config.backend === 'open_ai_compatible' ? 'active' : ''}`}
-              onClick={() => void patchConfig({ ...config, backend: 'open_ai_compatible' })}
-            >
-              自定义 OpenAI 兼容 API
-            </button>
-          </div>
-
-          {config.backend === 'doubao' ? (
-            <div className="doubao-box">
-              <div className="status-line">
-                {doubao?.loggedIn ? (
-                  <>
-                    <CheckCircle2
-                      size={13}
-                      style={{ display: 'inline', verticalAlign: '-2px', color: 'var(--success)', marginRight: 5 }}
-                    />
-                    已捕获豆包登录凭据（{doubao.cookieCount} 项 Cookie）。登录窗口已自动销毁释放内存，划词默认走 Rust 纯 HTTP 直连，无需打开官方豆包客户端。
-                  </>
-                ) : (
-                  <>
-                    点击下方按钮即可在当前页面直接展开豆包官方二维码扫码登录。登录成功后临时通道会<strong>立即自动销毁</strong>，平时不驻留任何浏览器进程。
-                  </>
-                )}
+          {/* Section 1: AI Backend */}
+          <section className="card">
+            <div className="card-title-row">
+              <div className="card-title">
+                <Cpu size={15} />
+                AI 引擎通道
               </div>
+              {config.backend === 'doubao' && (
+                <span className={`pill-badge ${doubao?.loggedIn ? 'ok' : 'warn'}`}>
+                  {doubao?.loggedIn
+                    ? doubao.workerWindowAlive
+                      ? '已登录 · 按需通道热态'
+                      : '已登录 · 0 后台浏览器'
+                    : '未登录豆包'}
+                </span>
+              )}
+            </div>
 
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => {
-                    setProbeResult(null)
-                    if (doubao?.loggedIn) {
-                      void invoke('open_doubao_login', { forceFresh: false })
-                    } else {
-                      setQrState({ stage: 'loading', dataUrl: null, hint: '正在获取官方豆包二维码…' })
-                      void invoke('start_inline_doubao_qr', { forceFresh: false })
-                    }
-                  }}
-                >
-                  <QrCode size={14} />
-                  {doubao?.loggedIn ? '打开豆包验证 / 刷新' : '扫码登录豆包'}
-                </button>
+            <div className="segment">
+              <button
+                type="button"
+                className={`segment-btn ${config.backend === 'doubao' ? 'active' : ''}`}
+                onClick={() => void patchConfig({ ...config, backend: 'doubao' })}
+              >
+                豆包账号扫码（免 API Key）
+              </button>
+              <button
+                type="button"
+                className={`segment-btn ${config.backend === 'open_ai_compatible' ? 'active' : ''}`}
+                onClick={() => void patchConfig({ ...config, backend: 'open_ai_compatible' })}
+              >
+                自定义 OpenAI 兼容 API
+              </button>
+            </div>
 
-                {!doubao?.loggedIn && qrState.stage === 'idle' && (
+            {config.backend === 'doubao' ? (
+              <div className="doubao-box">
+                <div className="status-line">
+                  {doubao?.loggedIn ? (
+                    <>
+                      <CheckCircle2
+                        size={13}
+                        style={{ display: 'inline', verticalAlign: '-2px', color: 'var(--success)', marginRight: 5 }}
+                      />
+                      已捕获豆包登录凭据（{doubao.cookieCount} 项 Cookie）。划词、云端语音与截图识图均走 Rust 原生通道直连，0 后台浏览器常驻。
+                    </>
+                  ) : (
+                    <>
+                      点击下方按钮即可在当前页面直接展开豆包官方二维码扫码登录。登录成功后临时通道会<strong>立即自动销毁</strong>，平时不驻留任何浏览器进程。
+                    </>
+                  )}
+                </div>
+
+                <div className="btn-row">
                   <button
                     type="button"
-                    className="btn"
-                    onClick={() => void invoke('open_doubao_login', { forceFresh: false })}
+                    className="btn btn-primary"
+                    onClick={() => {
+                      setProbeResult(null)
+                      if (doubao?.loggedIn) {
+                        void invoke('open_doubao_login', { forceFresh: false })
+                      } else {
+                        setQrState({ stage: 'loading', dataUrl: null, hint: '正在获取官方豆包二维码…' })
+                        void invoke('start_inline_doubao_qr', { forceFresh: false })
+                      }
+                    }}
                   >
-                    <ExternalLink size={13} />
-                    网页 / 手机号登录
+                    <QrCode size={14} />
+                    {doubao?.loggedIn ? '打开豆包验证 / 刷新' : '扫码登录豆包'}
                   </button>
-                )}
 
-                {doubao?.loggedIn && (
-                  <>
+                  {!doubao?.loggedIn && qrState.stage === 'idle' && (
                     <button
                       type="button"
                       className="btn"
-                      disabled={probing}
-                      onClick={() => void handleProbe()}
+                      onClick={() => void invoke('open_doubao_login', { forceFresh: false })}
                     >
-                      <Activity size={14} />
-                      {probing ? '测活中…' : '测活验证'}
+                      <ExternalLink size={13} />
+                      网页 / 手机号登录
                     </button>
-                    {doubao.workerWindowAlive && (
+                  )}
+
+                  {doubao?.loggedIn && (
+                    <>
                       <button
                         type="button"
                         className="btn"
-                        onClick={() => void invoke('destroy_doubao_worker')}
+                        disabled={probing}
+                        onClick={() => void handleProbe()}
                       >
-                        <Trash2 size={14} />
-                        立即释放通道内存
+                        <Activity size={14} />
+                        {probing ? '测活中…' : '测活验证'}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={() => void handleLogout()}
-                    >
-                      <LogOut size={14} />
-                      退出账号
-                    </button>
-                  </>
+                      {doubao.workerWindowAlive && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => void invoke('destroy_doubao_worker')}
+                        >
+                          <Trash2 size={14} />
+                          立即释放通道内存
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => void handleLogout()}
+                      >
+                        <LogOut size={14} />
+                        退出账号
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {qrState.stage !== 'idle' && !doubao?.loggedIn && (
+                  <div className="qr-inline-panel">
+                    <div className="qr-frame">
+                      {qrState.dataUrl ? (
+                        <img src={qrState.dataUrl} alt="豆包扫码登录二维码" />
+                      ) : (
+                        <div className="qr-loading-placeholder">
+                          <Loader2 size={22} className="spin" />
+                          <span>加载二维码中…</span>
+                        </div>
+                      )}
+                      {qrState.stage === 'scanned' && (
+                        <div className="qr-scanned-mask">
+                          <CheckCircle2 size={26} />
+                          <span>已扫码，请确认</span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="qr-side">
+                      <div className="qr-title">使用豆包 / 飞书 App 扫码</div>
+                      <div className={`qr-hint ${qrState.stage === 'scanned' || qrState.stage === 'success' ? 'ok' : ''}`}>
+                        {qrState.hint || '请打开手机豆包或飞书 App 扫描左侧二维码'}
+                      </div>
+                      <div className="btn-row" style={{ marginTop: 4 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setQrState({ stage: 'loading', dataUrl: null, hint: '正在刷新二维码…' })
+                            void invoke('start_inline_doubao_qr', { forceFresh: false })
+                          }}
+                        >
+                          <RefreshCw size={12} />
+                          刷新
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void invoke('reveal_doubao_login')}
+                        >
+                          <ExternalLink size={12} />
+                          改用网页 / 手机号
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => void invoke('cancel_doubao_login')}
+                        >
+                          <X size={12} />
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  </div>
                 )}
-              </div>
 
-              {qrState.stage !== 'idle' && !doubao?.loggedIn && (
-                <div className="qr-inline-panel">
-                  <div className="qr-frame">
-                    {qrState.dataUrl ? (
-                      <img src={qrState.dataUrl} alt="豆包扫码登录二维码" />
-                    ) : (
-                      <div className="qr-loading-placeholder">
-                        <Loader2 size={22} className="spin" />
-                        <span>加载二维码中…</span>
-                      </div>
-                    )}
-                    {qrState.stage === 'scanned' && (
-                      <div className="qr-scanned-mask">
-                        <CheckCircle2 size={26} />
-                        <span>已扫码，请确认</span>
-                      </div>
-                    )}
+                {probeResult && (
+                  <div className={`probe-msg ${probeResult.ok ? 'ok' : 'err'}`}>{probeResult.msg}</div>
+                )}
+
+                <div className="field-row" style={{ paddingBottom: 0, borderBottom: 'none' }}>
+                  <div>
+                    <div className="field-label">传输策略</div>
+                    <div className="field-desc">智能模式平时 0 浏览器，遇风控才按需临时拉起并于 90s 后销毁</div>
                   </div>
-
-                  <div className="qr-side">
-                    <div className="qr-title">使用豆包 / 飞书 App 扫码</div>
-                    <div className={`qr-hint ${qrState.stage === 'scanned' || qrState.stage === 'success' ? 'ok' : ''}`}>
-                      {qrState.hint || '请打开手机豆包或飞书 App 扫描左侧二维码'}
-                    </div>
-                    <div className="btn-row" style={{ marginTop: 4 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          setQrState({ stage: 'loading', dataUrl: null, hint: '正在刷新二维码…' })
-                          void invoke('start_inline_doubao_qr', { forceFresh: false })
-                        }}
-                      >
-                        <RefreshCw size={12} />
-                        刷新
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => void invoke('reveal_doubao_login')}
-                      >
-                        <ExternalLink size={12} />
-                        改用网页 / 手机号
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => void invoke('cancel_doubao_login')}
-                      >
-                        <X size={12} />
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {probeResult && (
-                <div className={`probe-msg ${probeResult.ok ? 'ok' : 'err'}`}>{probeResult.msg}</div>
-              )}
-
-              <div className="field-row" style={{ paddingBottom: 0, borderBottom: 'none' }}>
-                <div>
-                  <div className="field-label">传输策略</div>
-                  <div className="field-desc">智能模式平时 0 浏览器，遇风控才按需临时拉起并于 90s 后销毁</div>
-                </div>
-                <select
-                  className="select-input"
-                  value={config.doubaoTransport}
-                  onChange={(e) =>
-                    void patchConfig({
-                      ...config,
-                      doubaoTransport: e.target.value as DoubaoTransport
-                    })
-                  }
-                >
-                  <option value="auto">智能（推荐）</option>
-                  <option value="pure_http_only">仅纯 HTTP</option>
-                  <option value="on_demand_web_view">按需内置通道</option>
-                </select>
-              </div>
-            </div>
-          ) : (
-            <div className="form-stack">
-              <div className="action-chips">
-                {OPENAI_PRESETS.map((p) => (
-                  <button
-                    key={p.name}
-                    type="button"
-                    className={`chip ${config.openai.baseUrl === p.baseUrl ? 'active' : ''}`}
-                    onClick={() =>
+                  <select
+                    className="select-input"
+                    value={config.doubaoTransport}
+                    onChange={(e) =>
                       void patchConfig({
                         ...config,
-                        openai: { ...config.openai, baseUrl: p.baseUrl, model: p.model }
+                        doubaoTransport: e.target.value as DoubaoTransport
                       })
                     }
                   >
-                    {p.name}
+                    <option value="auto">智能（推荐）</option>
+                    <option value="pure_http_only">仅纯 HTTP</option>
+                    <option value="on_demand_web_view">按需内置通道</option>
+                  </select>
+                </div>
+              </div>
+            ) : (
+              <div className="form-stack">
+                <div className="action-chips">
+                  {OPENAI_PRESETS.map((p) => (
+                    <button
+                      key={p.name}
+                      type="button"
+                      className={`chip ${config.openai.baseUrl === p.baseUrl ? 'active' : ''}`}
+                      onClick={() =>
+                        void patchConfig({
+                          ...config,
+                          openai: { ...config.openai, baseUrl: p.baseUrl, model: p.model }
+                        })
+                      }
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+                <div className="form-item">
+                  <label>Base URL</label>
+                  <input
+                    type="text"
+                    className="text-input"
+                    value={config.openai.baseUrl}
+                    onChange={(e) =>
+                      void patchConfig({
+                        ...config,
+                        openai: { ...config.openai, baseUrl: e.target.value }
+                      })
+                    }
+                    placeholder="https://ark.cn-beijing.volces.com/api/v3"
+                  />
+                </div>
+                <div className="form-item">
+                  <label>
+                    <KeyRound size={11} style={{ display: 'inline', marginRight: 4 }} />
+                    API Key
+                  </label>
+                  <input
+                    type="password"
+                    className="text-input"
+                    value={config.openai.apiKey}
+                    onChange={(e) =>
+                      void patchConfig({
+                        ...config,
+                        openai: { ...config.openai, apiKey: e.target.value }
+                      })
+                    }
+                    placeholder="sk-..."
+                  />
+                </div>
+                <div className="form-item">
+                  <label>模型名称</label>
+                  <input
+                    type="text"
+                    className="text-input"
+                    value={config.openai.model}
+                    onChange={(e) =>
+                      void patchConfig({
+                        ...config,
+                        openai: { ...config.openai, model: e.target.value }
+                      })
+                    }
+                    placeholder="doubao-seed-1-6-flash-250615"
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Section 2: Selection, Voice & Shortcuts */}
+          <section className="card">
+            <div className="card-title-row">
+              <div className="card-title">
+                <Sliders size={15} />
+                划词、语音与快捷键
+              </div>
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">启用全局划词工具栏</div>
+                <div className="field-desc">拖拽或双击选中文字自动弹出（全格式剪贴板保护，不冲掉图片与文件）</div>
+              </div>
+              <button
+                type="button"
+                className={`switch ${config.enabled ? 'on' : ''}`}
+                onClick={() => void patchConfig({ ...config, enabled: !config.enabled })}
+                aria-label="启用全局划词工具栏"
+              />
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">工具栏动作</div>
+                <div className="field-desc">只留你高频使用的动作，保持悬浮条极简紧凑</div>
+              </div>
+              <div className="action-chips">
+                {ALL_ACTIONS.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`chip ${config.enabledActions.includes(a.id) ? 'active' : ''}`}
+                    onClick={() => toggleAction(a.id)}
+                  >
+                    {a.label}
                   </button>
                 ))}
               </div>
-              <div className="form-item">
-                <label>Base URL</label>
-                <input
-                  type="text"
-                  className="text-input"
-                  value={config.openai.baseUrl}
-                  onChange={(e) =>
-                    void patchConfig({
-                      ...config,
-                      openai: { ...config.openai, baseUrl: e.target.value }
-                    })
-                  }
-                  placeholder="https://ark.cn-beijing.volces.com/api/v3"
-                />
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">默认翻译目标语言</div>
+                <div className="field-desc">「自动中英」会离线识别语种：中文→英文，外文→简体中文</div>
               </div>
-              <div className="form-item">
-                <label>
-                  <KeyRound size={11} style={{ display: 'inline', marginRight: 4 }} />
-                  API Key
-                </label>
-                <input
-                  type="password"
-                  className="text-input"
-                  value={config.openai.apiKey}
-                  onChange={(e) =>
-                    void patchConfig({
-                      ...config,
-                      openai: { ...config.openai, apiKey: e.target.value }
-                    })
-                  }
-                  placeholder="sk-..."
-                />
-              </div>
-              <div className="form-item">
-                <label>模型名称</label>
-                <input
-                  type="text"
-                  className="text-input"
-                  value={config.openai.model}
-                  onChange={(e) =>
-                    void patchConfig({
-                      ...config,
-                      openai: { ...config.openai, model: e.target.value }
-                    })
-                  }
-                  placeholder="doubao-seed-1-6-flash-250615"
-                />
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Section 2: Selection & Preferences */}
-        <section className="card">
-          <div className="card-title-row">
-            <div className="card-title">
-              <Sliders size={15} />
-              划词与偏好
-            </div>
-          </div>
-
-          <div className="field-row">
-            <div>
-              <div className="field-label">启用全局划词工具栏</div>
-              <div className="field-desc">在任意应用中拖拽或双击选中文字，光标旁自动弹出工具栏</div>
-            </div>
-            <button
-              type="button"
-              className={`switch ${config.enabled ? 'on' : ''}`}
-              onClick={() => void patchConfig({ ...config, enabled: !config.enabled })}
-              aria-label="启用全局划词工具栏"
-            />
-          </div>
-
-          <div className="field-row">
-            <div>
-              <div className="field-label">工具栏动作</div>
-              <div className="field-desc">只留你高频使用的动作，保持悬浮条极简紧凑</div>
-            </div>
-            <div className="action-chips">
-              {ALL_ACTIONS.map((a) => (
-                <button
-                  key={a.id}
-                  type="button"
-                  className={`chip ${config.enabledActions.includes(a.id) ? 'active' : ''}`}
-                  onClick={() => toggleAction(a.id)}
-                >
-                  {a.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="field-row">
-            <div>
-              <div className="field-label">默认翻译目标语言</div>
-              <div className="field-desc">「自动中英」会离线识别语种：中文→英文，外文→简体中文</div>
-            </div>
-            <select
-              className="select-input"
-              value={config.defaultTargetLang}
-              onChange={(e) => void patchConfig({ ...config, defaultTargetLang: e.target.value })}
-            >
-              {TARGET_LANGUAGES.map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="field-row">
-            <div>
-              <div className="field-label">手动触发快捷键</div>
-              <div className="field-desc">部分特殊软件自动划词不便时，选中后按快捷键唤出</div>
-            </div>
-            <input
-              type="text"
-              className="text-input"
-              style={{ width: 120, textAlign: 'center' }}
-              value={config.shortcut}
-              onChange={(e) => void patchConfig({ ...config, shortcut: e.target.value })}
-            />
-          </div>
-
-          <div className="field-row">
-            <div>
-              <div className="field-label">截图识图 / OCR 快捷键</div>
-              <div className="field-desc">全局任意界面按下即可框选图片文字，直连豆包多模态翻译与提取（0 后台常驻）</div>
-            </div>
-            <input
-              type="text"
-              className="text-input"
-              style={{ width: 120, textAlign: 'center' }}
-              value={config.captureShortcut || 'Alt+S'}
-              onChange={(e) => void patchConfig({ ...config, captureShortcut: e.target.value })}
-            />
-          </div>
-
-          <div className="field-row">
-            <div>
-              <div className="field-label">豆包语音朗读音色</div>
-              <div className="field-desc">直连豆包云端神经语音（英文单词自动切原生英音，离线自动回退系统朗读）</div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <select
                 className="select-input"
-                value={config.ttsVoice || 'auto'}
-                onChange={(e) => void patchConfig({ ...config, ttsVoice: e.target.value })}
+                value={config.defaultTargetLang}
+                onChange={(e) => void patchConfig({ ...config, defaultTargetLang: e.target.value })}
               >
-                {TTS_VOICES.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.label}
+                {TARGET_LANGUAGES.map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.label}
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">豆包语音朗读音色</div>
+                <div className="field-desc">直连豆包云端神经语音（英文单词自动切原生英音，离线自动回退）</div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <select
+                  className="select-input"
+                  value={config.ttsVoice || 'auto'}
+                  onChange={(e) => void patchConfig({ ...config, ttsVoice: e.target.value })}
+                >
+                  {TTS_VOICES.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    speakText(
+                      config.ttsVoice === 'en_male'
+                        ? 'PickBar native voice preview, crisp and natural.'
+                        : '你好，这是轻划豆包原生语音试听，Pronunciation check.'
+                    )
+                  }
+                  title="试听当前豆包神经语音音色"
+                >
+                  <Volume2 size={13} />
+                  试听
+                </button>
+              </div>
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">手动划词快捷键</div>
+                <div className="field-desc">点击录制组合键；特殊软件不便自动划词时选中后按下唤出</div>
+              </div>
+              <ShortcutRecorder
+                value={config.shortcut}
+                onChange={(val) => void patchConfig({ ...config, shortcut: val })}
+              />
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">截图识图 / OCR 快捷键</div>
+                <div className="field-desc">全局瞬冻屏幕框选图片文字，直连豆包多模态翻译与 OCR 提取</div>
+              </div>
+              <ShortcutRecorder
+                value={config.captureShortcut || 'Alt+S'}
+                onChange={(val) => void patchConfig({ ...config, captureShortcut: val })}
+              />
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">独立输入查词快捷键</div>
+                <div className="field-desc">无需划词，任意界面按下直接打字翻译、查词典或联网搜索</div>
+              </div>
+              <ShortcutRecorder
+                value={config.inputShortcut || 'Alt+Q'}
+                onChange={(val) => void patchConfig({ ...config, inputShortcut: val })}
+              />
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">界面外观</div>
+                <div className="field-desc">实时跟随系统深浅色自动切换毛玻璃风格</div>
+              </div>
+              <select
+                className="select-input"
+                value={config.theme}
+                onChange={(e) =>
+                  void patchConfig({
+                    ...config,
+                    theme: e.target.value as AppConfig['theme']
+                  })
+                }
+              >
+                <option value="system">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+              </select>
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">开机自动启动</div>
+                <div className="field-desc">静默驻留系统托盘，开机即享划词</div>
+              </div>
+              <button
+                type="button"
+                className={`switch ${config.autoLaunch ? 'on' : ''}`}
+                onClick={() => void patchConfig({ ...config, autoLaunch: !config.autoLaunch })}
+                aria-label="开机自动启动"
+              />
+            </div>
+          </section>
+
+          {/* Section 3: App Blacklist */}
+          <section className="card">
+            <div className="card-title-row">
+              <div className="card-title">
+                <ShieldBan size={15} />
+                应用屏蔽黑名单
+              </div>
+              <span className="pill-badge neutral">{config.excludedApps.length} 项</span>
+            </div>
+            <div className="field-desc" style={{ marginBottom: 10 }}>
+              在以下进程（密码管理器、游戏、绘图软件、远程桌面等）内划选文字时不会自动弹出工具栏。
+            </div>
+
+            <div className="blacklist-tags">
+              {config.excludedApps.map((appName) => (
+                <span key={appName} className="tag-pill">
+                  <span>{appName}</span>
+                  <button
+                    type="button"
+                    className="tag-remove"
+                    onClick={() => removeExcludedApp(appName)}
+                    title={`移出黑名单: ${appName}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+
+            <form
+              className="blacklist-add-row"
+              onSubmit={(e) => {
+                e.preventDefault()
+                addExcludedApp(newExcluded)
+              }}
+            >
+              <input
+                type="text"
+                className="text-input"
+                style={{ flex: 1 }}
+                placeholder="输入进程名，如 Photoshop.exe / Code.exe / WeChat"
+                value={newExcluded}
+                onChange={(e) => setNewExcluded(e.target.value)}
+              />
+              <button type="submit" className="btn btn-sm" disabled={!newExcluded.trim()}>
+                <Plus size={12} />
+                添加
+              </button>
+            </form>
+
+            <div className="preset-row">
+              <span className="preset-label">常用快速屏蔽：</span>
+              {COMMON_EXCLUDED_PRESETS.filter(
+                (p) => !config.excludedApps.some((x) => x.toLowerCase() === p.toLowerCase())
+              ).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className="chip"
+                  style={{ height: 23, fontSize: 11 }}
+                  onClick={() => addExcludedApp(preset)}
+                >
+                  + {preset}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* Section 4: Diagnostics & Updates */}
+          <section className="card">
+            <div className="card-title-row">
+              <div className="card-title">
+                <Stethoscope size={15} />
+                诊断与版本
+              </div>
+              <span className="pill-badge neutral">v{platform?.version || '0.2.0'}</span>
+            </div>
+            <div className="btn-row">
+              <button type="button" className="btn btn-sm" onClick={() => void handleCopyDiag()}>
+                <ClipboardCopy size={12} />
+                复制脱敏诊断报告
+              </button>
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() =>
-                  speakText(
-                    config.ttsVoice === 'en_male'
-                      ? 'PickBar native voice preview, crisp and natural.'
-                      : '你好，这是轻划豆包原生语音试听，Pronunciation check.'
-                  )
-                }
-                title="试听当前豆包神经语音音色"
+                disabled={checkingUpdate}
+                onClick={() => void handleCheckUpdate()}
               >
-                <Volume2 size={13} />
-                试听
+                <Download size={12} />
+                {checkingUpdate ? '检查中…' : '检查更新'}
               </button>
             </div>
-          </div>
+            {diagMsg && <div className="probe-msg ok" style={{ marginTop: 8 }}>{diagMsg}</div>}
+          </section>
 
-          <div className="field-row">
-            <div>
-              <div className="field-label">界面外观</div>
-              <div className="field-desc">支持跟随系统自动切换浅色 / 暗黑毛玻璃风格</div>
+          <footer className="settings-footer">
+            轻划 PickBar v{platform?.version || '0.2.0'} ({platform?.os || 'desktop'}/{platform?.arch || ''}) · MIT Open Source · 关闭本窗口立即销毁释放内存
+          </footer>
+        </main>
+      ) : (
+        <main className="settings-scroll">
+          <section className="card">
+            <div className="history-toolbar">
+              <div className="history-search-box">
+                <Search size={13} />
+                <input
+                  type="text"
+                  placeholder="搜索查过的单词、句子或译文…"
+                  value={historyQuery}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                className={`chip ${starredOnly ? 'active' : ''}`}
+                onClick={() => setStarredOnly((v) => !v)}
+              >
+                <Star size={11} style={{ display: 'inline', marginRight: 3, verticalAlign: '-1px' }} />
+                仅看生词收藏
+              </button>
             </div>
-            <select
-              className="select-input"
-              value={config.theme}
-              onChange={(e) =>
-                void patchConfig({
-                  ...config,
-                  theme: e.target.value as AppConfig['theme']
-                })
-              }
-            >
-              <option value="system">跟随系统</option>
-              <option value="light">浅色</option>
-              <option value="dark">深色</option>
-            </select>
-          </div>
 
-          <div className="field-row">
-            <div>
-              <div className="field-label">开机自动启动</div>
-              <div className="field-desc">静默驻留系统托盘，开机即享划词</div>
+            <div className="btn-row" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleExport('anki_tsv')}
+              >
+                <Download size={12} />
+                导出 Anki (TSV)
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleExport('markdown')}
+              >
+                <Copy size={12} />
+                导出 Markdown
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={() => void invoke('clear_history', { includeStarred: false }).then(() => loadHistory())}
+                title="清空未收藏的普通历史，星标生词完整保留"
+              >
+                <Trash2 size={12} />
+                清空非收藏
+              </button>
             </div>
-            <button
-              type="button"
-              className={`switch ${config.autoLaunch ? 'on' : ''}`}
-              onClick={() => void patchConfig({ ...config, autoLaunch: !config.autoLaunch })}
-              aria-label="开机自动启动"
-            />
-          </div>
-        </section>
 
-        <footer className="settings-footer">
-          轻划 PickBar v{platform?.version || '0.1.0'} ({platform?.os || 'desktop'}/{platform?.arch || ''}) · MIT Open Source · 关闭本窗口将静默驻留托盘
-        </footer>
-      </main>
+            {historyNotice && (
+              <div className="probe-msg ok" style={{ marginTop: 8 }}>{historyNotice}</div>
+            )}
+          </section>
+
+          <div className="history-list">
+            {historyList.length === 0 ? (
+              <div className="card empty-hint">
+                {starredOnly
+                  ? '还没有星标收藏的生词，点击任意记录右侧的 ★ 即可收藏。'
+                  : '暂无查词记录。划词、按 Alt+Q 独立查词或按 Alt+S 截图识图后会自动记录在这里。'}
+              </div>
+            ) : (
+              historyList.map((item) => (
+                <div key={item.id} className="history-card">
+                  <div className="history-card-head">
+                    <span className="history-src">{item.sourceText || '[截图识图]'}</span>
+                    <div className="history-card-actions">
+                      {item.sourceText && item.sourceText !== '[截图识图]' && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => speakText(item.sourceText)}
+                          title="豆包神经语音朗读"
+                        >
+                          <Volume2 size={13} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`icon-btn ${item.starred ? 'star-on' : ''}`}
+                        onClick={() =>
+                          void invoke('toggle_history_star', { id: item.id }).then(() => loadHistory())
+                        }
+                        title={item.starred ? '取消收藏' : '加入生词本'}
+                      >
+                        <Star size={13} fill={item.starred ? 'currentColor' : 'none'} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => void invoke('copy_text', { text: item.resultText })}
+                        title="复制译文"
+                      >
+                        <Copy size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() =>
+                          void invoke('delete_history_item', { id: item.id }).then(() => loadHistory())
+                        }
+                        title="删除"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="history-res">{item.resultText}</div>
+                </div>
+              ))
+            )}
+          </div>
+        </main>
+      )}
     </div>
   )
 }

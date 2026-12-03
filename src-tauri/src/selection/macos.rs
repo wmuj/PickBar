@@ -1,13 +1,16 @@
 use crate::selection::{normalize_selected_text, SelectionControl, SelectionPayload, SelectionSignal};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 type CFTypeRef = *const c_void;
 type CFStringRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFNumberRef = *const c_void;
 type CFRunLoopRef = *const c_void;
 type CFRunLoopSourceRef = *const c_void;
 type CFMachPortRef = *const c_void;
@@ -17,10 +20,24 @@ type CGEventTapProxy = *const c_void;
 type CGEventMask = u64;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct CGPoint {
     x: f64,
     y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
@@ -32,6 +49,11 @@ const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
+static TAP_RUNLOOP: AtomicUsize = AtomicUsize::new(0);
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -64,11 +86,17 @@ extern "C" {
     ) -> CGEventRef;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: CFTypeRef);
+    fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
+    fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> bool;
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const c_char,
@@ -91,6 +119,7 @@ extern "C" {
     fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: CFRunLoopRef);
     static kCFRunLoopCommonModes: CFStringRef;
 }
 
@@ -102,12 +131,97 @@ enum MacHookAction {
 struct TapContext {
     tx: mpsc::Sender<MacHookAction>,
     down_pos: Option<(f64, f64)>,
+    down_time: Option<Instant>,
+    down_in_self: bool,
     last_up_pos: Option<(f64, f64)>,
     last_up_time: Option<Instant>,
 }
 
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
+}
+
+fn make_cf_string(cstr_with_nul: &[u8]) -> CFStringRef {
+    unsafe {
+        CFStringCreateWithCString(
+            ptr::null(),
+            cstr_with_nul.as_ptr() as *const c_char,
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    }
+}
+
+/// Inspect topmost visible on-screen window under `(x, y)` to check whether it belongs to PickBar.
+fn is_point_in_own_process(x: f64, y: f64) -> bool {
+    unsafe {
+        let arr = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        if arr.is_null() {
+            return false;
+        }
+        let k_pid = make_cf_string(b"kCGWindowOwnerPID\0");
+        let k_bounds = make_cf_string(b"kCGWindowBounds\0");
+        let k_alpha = make_cf_string(b"kCGWindowAlpha\0");
+        let own_pid = std::process::id() as i32;
+
+        let count = CFArrayGetCount(arr);
+        let mut hit_own = false;
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(arr, i) as CFDictionaryRef;
+            if dict.is_null() {
+                continue;
+            }
+            let bounds_val = CFDictionaryGetValue(dict, k_bounds as *const c_void) as CFDictionaryRef;
+            if bounds_val.is_null() {
+                continue;
+            }
+            let mut rect = CGRect::default();
+            if !CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect) {
+                continue;
+            }
+            if rect.size.width <= 1.0 || rect.size.height <= 1.0 {
+                continue;
+            }
+            // Skip invisible overlays
+            let alpha_val = CFDictionaryGetValue(dict, k_alpha as *const c_void) as CFNumberRef;
+            if !alpha_val.is_null() {
+                let mut alpha_i: i32 = 1;
+                if CFNumberGetValue(alpha_val, K_CF_NUMBER_SINT32_TYPE, &mut alpha_i as *mut i32 as *mut c_void) {
+                    if alpha_i == 0 {
+                        continue;
+                    }
+                }
+            }
+            let inside = x >= rect.origin.x
+                && x <= rect.origin.x + rect.size.width
+                && y >= rect.origin.y
+                && y <= rect.origin.y + rect.size.height;
+            if inside {
+                let pid_val = CFDictionaryGetValue(dict, k_pid as *const c_void) as CFNumberRef;
+                if !pid_val.is_null() {
+                    let mut pid: i32 = 0;
+                    if CFNumberGetValue(pid_val, K_CF_NUMBER_SINT32_TYPE, &mut pid as *mut i32 as *mut c_void) {
+                        hit_own = pid == own_pid;
+                    }
+                }
+                break;
+            }
+        }
+
+        if !k_pid.is_null() {
+            CFRelease(k_pid);
+        }
+        if !k_bounds.is_null() {
+            CFRelease(k_bounds);
+        }
+        if !k_alpha.is_null() {
+            CFRelease(k_alpha);
+        }
+        CFRelease(arr);
+        hit_own
+    }
 }
 
 extern "C" fn event_tap_callback(
@@ -124,34 +238,49 @@ extern "C" fn event_tap_callback(
 
     match event_type {
         K_CG_EVENT_LEFT_MOUSE_DOWN => {
+            let in_self = is_point_in_own_process(loc.x, loc.y);
+            ctx.down_in_self = in_self;
             ctx.down_pos = Some((loc.x, loc.y));
-            let _ = ctx.tx.send(MacHookAction::OutsideClick);
+            ctx.down_time = Some(Instant::now());
+            if !in_self {
+                let _ = ctx.tx.send(MacHookAction::OutsideClick);
+            }
         }
         K_CG_EVENT_LEFT_MOUSE_UP => {
-            let now = Instant::now();
-            let is_drag = ctx
-                .down_pos
-                .take()
-                .map(|(dx, dy)| (loc.x - dx).hypot(loc.y - dy) >= 8.0)
-                .unwrap_or(false);
-            let is_dbl = match (ctx.last_up_pos, ctx.last_up_time) {
-                (Some((px, py)), Some(pt)) => {
-                    now.duration_since(pt).as_millis() <= 450
-                        && (loc.x - px).hypot(loc.y - py) <= 6.0
+            let was_in_self = ctx.down_in_self;
+            let down = ctx.down_pos.take();
+            let down_time = ctx.down_time.take();
+            ctx.down_in_self = false;
+
+            if !was_in_self && !is_point_in_own_process(loc.x, loc.y) {
+                let now = Instant::now();
+                let held_ms = down_time
+                    .map(|t| now.duration_since(t).as_millis() as u64)
+                    .unwrap_or(0);
+                let is_drag = down
+                    .map(|(dx, dy)| (loc.x - dx).hypot(loc.y - dy) >= 12.0 && held_ms >= 65)
+                    .unwrap_or(false);
+                let is_dbl = match (ctx.last_up_pos, ctx.last_up_time) {
+                    (Some((px, py)), Some(pt)) => {
+                        now.duration_since(pt).as_millis() <= 420
+                            && (loc.x - px).hypot(loc.y - py) <= 6.0
+                    }
+                    _ => false,
+                };
+                ctx.last_up_pos = Some((loc.x, loc.y));
+                ctx.last_up_time = Some(now);
+                if is_drag || is_dbl {
+                    let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
+                        x: loc.x.round() as i32,
+                        y: loc.y.round() as i32,
+                    });
                 }
-                _ => false,
-            };
-            ctx.last_up_pos = Some((loc.x, loc.y));
-            ctx.last_up_time = Some(now);
-            if is_drag || is_dbl {
-                let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
-                    x: loc.x.round() as i32,
-                    y: loc.y.round() as i32,
-                });
             }
         }
         K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_SCROLL_WHEEL => {
-            let _ = ctx.tx.send(MacHookAction::OutsideClick);
+            if !is_point_in_own_process(loc.x, loc.y) {
+                let _ = ctx.tx.send(MacHookAction::OutsideClick);
+            }
         }
         _ => {}
     }
@@ -165,13 +294,15 @@ pub fn start_listener(
 ) {
     let (tx, rx) = mpsc::channel::<MacHookAction>();
 
-    // Thread 1: CGEventTap loop
+    // Thread 1: CGEventTap loop (cleanly stopped via stop_listener -> CFRunLoopStop)
     thread::Builder::new()
         .name("pickbar-macos-tap".to_string())
         .spawn(move || unsafe {
             let ctx = Box::into_raw(Box::new(TapContext {
                 tx,
                 down_pos: None,
+                down_time: None,
+                down_in_self: false,
                 last_up_pos: None,
                 last_up_time: None,
             }));
@@ -195,12 +326,15 @@ pub fn start_listener(
             let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
             if !source.is_null() {
                 let rl = CFRunLoopGetCurrent();
+                TAP_RUNLOOP.store(rl as usize, Ordering::SeqCst);
                 CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                 CGEventTapEnable(tap, true);
                 CFRunLoopRun();
+                TAP_RUNLOOP.store(0, Ordering::SeqCst);
                 CFRelease(source);
             }
             CFRelease(tap);
+            drop(Box::from_raw(ctx));
         })
         .ok();
 
@@ -217,15 +351,19 @@ pub fn start_listener(
                         if !control.enabled.load(Ordering::SeqCst) {
                             continue;
                         }
-                        thread::sleep(Duration::from_millis(50));
-                        if let Some(text) = read_selected_text_macos() {
+                        thread::sleep(Duration::from_millis(55));
+                        let app_name = read_focused_app_name().unwrap_or_default();
+                        if is_app_excluded(&app_name, &control.excluded_apps.lock().unwrap()) {
+                            continue;
+                        }
+                        if let Some((text, editable)) = read_selected_text_macos() {
                             if let Some(clean) = normalize_selected_text(&text) {
                                 on_signal(SelectionSignal::Selected(SelectionPayload {
                                     text: clean,
                                     x,
                                     y,
-                                    editable: false,
-                                    app_name: String::new(),
+                                    editable,
+                                    app_name,
                                 }));
                             }
                         }
@@ -234,6 +372,31 @@ pub fn start_listener(
             }
         })
         .ok();
+}
+
+pub fn stop_listener() {
+    let rl = TAP_RUNLOOP.swap(0, Ordering::SeqCst);
+    if rl != 0 {
+        unsafe {
+            CFRunLoopStop(rl as CFRunLoopRef);
+        }
+    }
+}
+
+fn is_app_excluded(app_name: &str, excluded: &[String]) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    excluded.iter().any(|ex| {
+        let stem = ex
+            .trim()
+            .to_lowercase()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".app")
+            .to_string();
+        !stem.is_empty() && (lower == stem || lower.contains(&stem))
+    })
 }
 
 pub fn capture_selection_now() -> Option<SelectionPayload> {
@@ -247,14 +410,15 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
             p
         }
     };
-    let text = read_selected_text_macos()?;
+    let app_name = read_focused_app_name().unwrap_or_default();
+    let (text, editable) = read_selected_text_macos()?;
     let clean = normalize_selected_text(&text)?;
     Some(SelectionPayload {
         text: clean,
         x: loc.x.round() as i32,
         y: loc.y.round() as i32,
-        editable: false,
-        app_name: String::new(),
+        editable,
+        app_name,
     })
 }
 
@@ -285,7 +449,7 @@ fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
     }
 }
 
-fn read_via_ax() -> Option<String> {
+fn read_focused_app_name() -> Option<String> {
     unsafe {
         if !AXIsProcessTrusted() {
             return None;
@@ -294,11 +458,38 @@ fn read_via_ax() -> Option<String> {
         if sys.is_null() {
             return None;
         }
-        let attr_focused = CFStringCreateWithCString(
-            ptr::null(),
-            b"AXFocusedUIElement\0".as_ptr() as *const c_char,
-            K_CF_STRING_ENCODING_UTF8,
-        );
+        let attr_app = make_cf_string(b"AXFocusedApplication\0");
+        let mut focused_app: CFTypeRef = ptr::null();
+        let err1 = AXUIElementCopyAttributeValue(sys, attr_app, &mut focused_app);
+        CFRelease(attr_app);
+        CFRelease(sys);
+        if err1 != 0 || focused_app.is_null() {
+            return None;
+        }
+        let attr_title = make_cf_string(b"AXTitle\0");
+        let mut title_val: CFTypeRef = ptr::null();
+        let err2 = AXUIElementCopyAttributeValue(focused_app, attr_title, &mut title_val);
+        CFRelease(attr_title);
+        CFRelease(focused_app);
+        if err2 != 0 || title_val.is_null() {
+            return None;
+        }
+        let out = cf_string_to_rust(title_val);
+        CFRelease(title_val);
+        out
+    }
+}
+
+fn read_via_ax() -> Option<(String, bool)> {
+    unsafe {
+        if !AXIsProcessTrusted() {
+            return None;
+        }
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let attr_focused = make_cf_string(b"AXFocusedUIElement\0");
         let mut focused: CFTypeRef = ptr::null();
         let err1 = AXUIElementCopyAttributeValue(sys, attr_focused, &mut focused);
         CFRelease(attr_focused);
@@ -307,11 +498,24 @@ fn read_via_ax() -> Option<String> {
             return None;
         }
 
-        let attr_sel = CFStringCreateWithCString(
-            ptr::null(),
-            b"AXSelectedText\0".as_ptr() as *const c_char,
-            K_CF_STRING_ENCODING_UTF8,
-        );
+        // Check if focused element is an editable text input
+        let mut editable = false;
+        let attr_role = make_cf_string(b"AXRole\0");
+        let mut role_val: CFTypeRef = ptr::null();
+        if AXUIElementCopyAttributeValue(focused, attr_role, &mut role_val) == 0 && !role_val.is_null() {
+            if let Some(role) = cf_string_to_rust(role_val) {
+                if matches!(
+                    role.as_str(),
+                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+                ) {
+                    editable = true;
+                }
+            }
+            CFRelease(role_val);
+        }
+        CFRelease(attr_role);
+
+        let attr_sel = make_cf_string(b"AXSelectedText\0");
         let mut sel_val: CFTypeRef = ptr::null();
         let err2 = AXUIElementCopyAttributeValue(focused, attr_sel, &mut sel_val);
         CFRelease(attr_sel);
@@ -322,7 +526,7 @@ fn read_via_ax() -> Option<String> {
 
         let out = cf_string_to_rust(sel_val);
         CFRelease(sel_val);
-        out
+        out.map(|s| (s, editable))
     }
 }
 
@@ -343,47 +547,75 @@ fn send_cmd_key(keycode: u16) {
     }
 }
 
-fn read_selected_text_macos() -> Option<String> {
-    if let Some(ax_text) = read_via_ax() {
+fn read_selected_text_macos() -> Option<(String, bool)> {
+    if let Some((ax_text, editable)) = read_via_ax() {
         if !ax_text.trim().is_empty() {
-            return Some(ax_text);
+            return Some((ax_text, editable));
         }
     }
 
-    // Clipboard-preserving Cmd+C fallback (keycode 8 = 'C' on macOS)
+    // Clipboard-preserving Cmd+C fallback (preserves both text and images!)
     let mut clipboard = arboard::Clipboard::new().ok()?;
-    let prev = clipboard.get_text().ok();
+    let prev_text = clipboard.get_text().ok();
+    let prev_img = if prev_text.is_none() {
+        clipboard.get_image().ok().map(|img| {
+            arboard::ImageData {
+                width: img.width,
+                height: img.height,
+                bytes: std::borrow::Cow::Owned(img.bytes.into_owned()),
+            }
+        })
+    } else {
+        None
+    };
+
     let sentinel = format!("__pickbar_probe_{}__", uuid::Uuid::new_v4());
     let _ = clipboard.set_text(sentinel.clone());
 
-    send_cmd_key(8);
+    send_cmd_key(8); // 'C'
     thread::sleep(Duration::from_millis(90));
 
     let captured = clipboard.get_text().ok();
-    if let Some(old) = prev {
+    if let Some(old) = prev_text {
         let _ = clipboard.set_text(old);
+    } else if let Some(img) = prev_img {
+        let _ = clipboard.set_image(img);
+    } else {
+        let _ = clipboard.clear();
     }
 
-    captured.filter(|s| s != &sentinel)
+    captured.filter(|s| s != &sentinel).map(|s| (s, false))
 }
 
 pub fn paste_replacement(text: &str) -> Result<(), String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板: {}", e))?;
-    let prev = clipboard.get_text().ok();
+    let prev_text = clipboard.get_text().ok();
+    let prev_img = if prev_text.is_none() {
+        clipboard.get_image().ok().map(|img| arboard::ImageData {
+            width: img.width,
+            height: img.height,
+            bytes: std::borrow::Cow::Owned(img.bytes.into_owned()),
+        })
+    } else {
+        None
+    };
+
     clipboard
         .set_text(text.to_string())
         .map_err(|e| format!("写入剪贴板失败: {}", e))?;
 
     thread::sleep(Duration::from_millis(80));
-    send_cmd_key(9); // keycode 9 = 'V' on macOS
+    send_cmd_key(9); // 'V'
 
-    if let Some(old) = prev {
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(220));
-            if let Ok(mut cb) = arboard::Clipboard::new() {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(240));
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Some(old) = prev_text {
                 let _ = cb.set_text(old);
+            } else if let Some(img) = prev_img {
+                let _ = cb.set_image(img);
             }
-        });
-    }
+        }
+    });
     Ok(())
 }

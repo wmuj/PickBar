@@ -15,6 +15,7 @@ export interface AppConfig {
   theme: 'system' | 'light' | 'dark'
   shortcut: string
   captureShortcut: string
+  inputShortcut: string
   ttsVoice: string
   autoLaunch: boolean
   enabledActions: string[]
@@ -22,12 +23,31 @@ export interface AppConfig {
   openai: OpenAiConfig
 }
 
+export interface HistoryItem {
+  id: string
+  createdAt: number
+  mode: 'text' | 'input' | 'vision' | string
+  action: string
+  sourceText: string
+  resultText: string
+  targetLang: string
+  starred: boolean
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseUrl: string
+  notes: string
+}
+
 export interface ScreenCaptureSession {
   originX: number
   originY: number
   width: number
   height: number
-  previewDataUrl: string
+  previewUrl: string
 }
 
 export interface DoubaoStatus {
@@ -55,7 +75,7 @@ export interface SelectionPayload {
 
 export interface ResultOpenPayload {
   requestId: string
-  mode?: 'text' | 'vision'
+  mode?: 'text' | 'input' | 'vision'
   action: string
   text: string
   targetLang: string

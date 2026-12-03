@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Image as ImageIcon,
   Loader2,
@@ -16,6 +17,7 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  Star,
   Volume2,
   VolumeX,
   X
@@ -23,6 +25,7 @@ import {
 import { SimpleMarkdown } from '../lib/markdown'
 import { speakText, stopSpeaking } from '../lib/speech'
 import {
+  HistoryItem,
   ResultOpenPayload,
   StreamEventPayload,
   TARGET_LANGUAGES,
@@ -48,12 +51,14 @@ const CHANNEL_LABEL: Record<string, string> = {
   doubao_vision: '豆包原生识图 · 0 后台浏览器',
   doubao_webview: '豆包按需通道 · 闲置 90s 释放',
   cache: '本地热词缓存 · 0ms 秒出',
+  history: '本地查词历史',
   openai: '自定义 OpenAI API',
   doubao: '豆包账号'
 }
 
 export function ResultView() {
   const [session, setSession] = useState<ResultOpenPayload | null>(null)
+  const [inputDraft, setInputDraft] = useState('')
   const [content, setContent] = useState('')
   const [statusHint, setStatusHint] = useState('')
   const [streaming, setStreaming] = useState(false)
@@ -68,8 +73,18 @@ export function ResultView() {
   const [copied, setCopied] = useState(false)
   const [followup, setFollowup] = useState('')
 
+  // Inline quick history drawer
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([])
+
   const activeReqRef = useRef<string>('')
   const bodyRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+
+  const refreshHistory = async () => {
+    const items = await invoke<HistoryItem[]>('list_history', { limit: 30 })
+    setHistoryItems(items)
+  }
 
   useEffect(() => {
     document.body.className = 'view-transparent'
@@ -82,13 +97,22 @@ export function ResultView() {
       setSpeakingTarget(null)
       setSpeakingLoading(null)
       setSession(ev.payload)
+      setHistoryOpen(false)
       setContent('')
       setStatusHint('')
       setErrorInfo(null)
-      setStreaming(true)
       setSourceExpanded(false)
       setThumbExpanded(false)
       setFollowup('')
+
+      const isEmptyQuickInput = ev.payload.mode === 'input' && !ev.payload.text.trim()
+      setStreaming(!isEmptyQuickInput)
+      if (ev.payload.mode === 'input') {
+        setInputDraft(ev.payload.text || '')
+        if (isEmptyQuickInput) {
+          setTimeout(() => inputRef.current?.focus(), 40)
+        }
+      }
     })
 
     const unStream = listen<StreamEventPayload>('ai:stream', (ev) => {
@@ -120,6 +144,10 @@ export function ResultView() {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (historyOpen) {
+          setHistoryOpen(false)
+          return
+        }
         stopSpeaking()
         setSpeakingTarget(null)
         setSpeakingLoading(null)
@@ -134,7 +162,7 @@ export function ResultView() {
       unStream.then((f) => f())
       window.removeEventListener('keydown', onKey)
     }
-  }, [])
+  }, [historyOpen])
 
   useEffect(() => {
     if (streaming && bodyRef.current) {
@@ -143,16 +171,20 @@ export function ResultView() {
   }, [content, streaming])
 
   const isVision = session?.mode === 'vision'
+  const isInput = session?.mode === 'input'
   const tabs = isVision ? VISION_TABS : TEXT_TABS
   const showLangSelect = session?.action === 'translate' || session?.action === 'ocr_translate'
 
   const rerun = async (overrides?: {
     action?: string
+    text?: string
     targetLang?: string
     followup?: string
     bypassCache?: boolean
   }) => {
     if (!session) return
+    const nextAction = overrides?.action ?? session.action
+    const nextLang = overrides?.targetLang ?? session.targetLang
     const isFollowup = Boolean(overrides?.followup)
     if (!isFollowup) {
       setConversationId(null)
@@ -160,28 +192,37 @@ export function ResultView() {
 
     if (session.mode === 'vision') {
       await invoke('rerun_vision_action', {
-        action: overrides?.action ?? session.action,
-        targetLang: overrides?.targetLang ?? session.targetLang,
+        action: nextAction,
+        targetLang: nextLang,
         followup: overrides?.followup ?? null,
         conversationId: isFollowup ? conversationId : null
       })
       return
     }
 
+    const queryText = (overrides?.text ?? (isInput ? inputDraft : session.text)).trim()
+    if (!queryText) {
+      setSession({ ...session, action: nextAction, targetLang: nextLang })
+      inputRef.current?.focus()
+      return
+    }
+
     await invoke('trigger_toolbar_action', {
       req: {
-        action: overrides?.action ?? session.action,
-        text: session.text,
-        targetLang: overrides?.targetLang ?? session.targetLang,
+        action: nextAction,
+        text: queryText,
+        targetLang: nextLang,
         followup: overrides?.followup,
         conversationId: isFollowup ? conversationId : null,
         bypassCache: overrides?.bypassCache ?? false,
-        editable: session.editable
+        editable: session.editable,
+        mode: isInput ? 'input' : 'text'
       }
     })
   }
 
   const toggleSpeak = (target: 'source' | 'result', text: string) => {
+    if (!text.trim()) return
     if (speakingTarget === target || speakingLoading === target) {
       stopSpeaking()
       setSpeakingTarget(null)
@@ -228,6 +269,36 @@ export function ResultView() {
     if (!q || !session) return
     setFollowup('')
     await rerun({ followup: q })
+  }
+
+  const openHistoryDrawer = async () => {
+    const next = !historyOpen
+    setHistoryOpen(next)
+    if (next) {
+      await refreshHistory()
+    }
+  }
+
+  const loadFromHistory = (item: HistoryItem) => {
+    stopSpeaking()
+    setSpeakingTarget(null)
+    setSpeakingLoading(null)
+    activeReqRef.current = `hist_${item.id}`
+    setHistoryOpen(false)
+    setStreaming(false)
+    setErrorInfo(null)
+    setChannel('history')
+    setSession({
+      requestId: `hist_${item.id}`,
+      mode: 'text',
+      action: item.action.startsWith('ocr_') ? 'translate' : item.action,
+      text: item.sourceText,
+      targetLang: item.targetLang || 'zh',
+      editable: false,
+      isWord: false,
+      imageDataUrl: null
+    })
+    setContent(item.resultText)
   }
 
   const renderSpeakIcon = (target: 'source' | 'result', size: number) => {
@@ -283,6 +354,15 @@ export function ResultView() {
 
             <button
               type="button"
+              className={`icon-btn ${historyOpen ? 'active' : ''}`}
+              onClick={() => void openHistoryDrawer()}
+              title="最近查词历史与收藏"
+            >
+              <Clock size={14} />
+            </button>
+
+            <button
+              type="button"
               className={`icon-btn ${pinned ? 'active' : ''}`}
               onClick={() => void togglePin()}
               title={pinned ? '取消固定窗口' : '固定窗口（点击外部不关闭）'}
@@ -305,8 +385,49 @@ export function ResultView() {
           </div>
         </div>
 
+        {/* Standalone Quick Input textarea (Alt+Q) */}
+        {isInput && !historyOpen && (
+          <div className="quick-input-wrap">
+            <textarea
+              ref={inputRef}
+              className="quick-input-box"
+              rows={2}
+              placeholder="输入或粘贴中英文单词、段落… 按 Enter 立即翻译/解析，Shift+Enter 换行"
+              value={inputDraft}
+              onChange={(e) => setInputDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  void rerun({ text: inputDraft })
+                }
+              }}
+            />
+            <div className="quick-input-actions">
+              {inputDraft.trim() && (
+                <button
+                  type="button"
+                  className={`icon-btn ${speakingTarget === 'source' || speakingLoading === 'source' ? 'active' : ''}`}
+                  onClick={() => toggleSpeak('source', inputDraft)}
+                  title="豆包语音朗读输入内容"
+                >
+                  {renderSpeakIcon('source', 13)}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!inputDraft.trim() || streaming}
+                onClick={() => void rerun({ text: inputDraft })}
+              >
+                <Send size={12} />
+                发送
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Vision thumbnail bar when in screenshot OCR mode */}
-        {isVision && session?.imageDataUrl && (
+        {isVision && !historyOpen && session?.imageDataUrl && (
           <div className={`vision-thumb-strip ${thumbExpanded ? 'expanded' : ''}`}>
             <div className="vision-thumb-row" onClick={() => setThumbExpanded((v) => !v)}>
               <img src={session.imageDataUrl} alt="已框选截图" className="vision-thumb-img" />
@@ -327,7 +448,7 @@ export function ResultView() {
         )}
 
         {/* Collapsible source text bar with inline Doubao neural TTS speaker */}
-        {!isVision && session?.text && (
+        {!isVision && !isInput && !historyOpen && session?.text && (
           <div className={`source-strip ${sourceExpanded ? 'expanded' : ''}`}>
             <span
               className="source-text"
@@ -368,9 +489,49 @@ export function ResultView() {
           </div>
         )}
 
-        {/* Main streaming output */}
+        {/* Main body OR inline recent history drawer */}
         <div className="result-body" ref={bodyRef}>
-          {errorInfo ? (
+          {historyOpen ? (
+            <div className="history-drawer">
+              <div className="history-drawer-head">
+                <span>最近查词与收藏（点击回看）</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void invoke('open_settings')}
+                >
+                  打开完整生词本
+                </button>
+              </div>
+              {historyItems.length === 0 ? (
+                <div className="empty-hint">暂无历史记录，划词或按 Alt+Q 查词后自动记录。</div>
+              ) : (
+                historyItems.map((it) => (
+                  <div
+                    key={it.id}
+                    className="history-mini-item"
+                    onClick={() => loadFromHistory(it)}
+                  >
+                    <div className="history-mini-main">
+                      <div className="history-mini-src">{it.sourceText || '[截图识图]'}</div>
+                      <div className="history-mini-res">{it.resultText}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className={`icon-btn ${it.starred ? 'star-on' : ''}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void invoke('toggle_history_star', { id: it.id }).then(() => refreshHistory())
+                      }}
+                      title={it.starred ? '取消生词收藏' : '加入生词收藏'}
+                    >
+                      <Star size={13} fill={it.starred ? 'currentColor' : 'none'} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : errorInfo ? (
             <div
               className={`error-box ${
                 errorInfo.code === 'not_logged_in' || errorInfo.code === 'auth_expired' ? 'auth' : ''
@@ -420,33 +581,39 @@ export function ResultView() {
               <SimpleMarkdown content={content} />
               {streaming && <span className="streaming-dot" />}
             </div>
-          ) : (
+          ) : streaming ? (
             <div className="loading-state">
               <Loader2 size={15} className="spin" />
               <span>{statusHint || (isVision ? '豆包正在识图解析…' : '正在思考…')}</span>
+            </div>
+          ) : (
+            <div className="empty-hint">
+              在上方输入任意单词或段落并按 <strong>Enter</strong>，直连豆包零缓冲流式输出（支持词典音标、多语种翻译与云端神经朗读）。
             </div>
           )}
         </div>
 
         {/* Footer with quick follow-up + channel badge + Doubao neural TTS + copy / replace */}
         <div className="result-footer">
-          <form className="followup-row" onSubmit={(e) => void handleFollowupSubmit(e)}>
-            <input
-              type="text"
-              className="followup-input"
-              placeholder={isVision ? '针对这张截图继续追问… (Enter)' : '针对这段内容追问一句… (Enter)'}
-              value={followup}
-              onChange={(e) => setFollowup(e.target.value)}
-            />
-            <button
-              type="submit"
-              className="icon-btn"
-              disabled={!followup.trim() || streaming}
-              title="发送追问"
-            >
-              <Send size={13} />
-            </button>
-          </form>
+          {!isInput && (
+            <form className="followup-row" onSubmit={(e) => void handleFollowupSubmit(e)}>
+              <input
+                type="text"
+                className="followup-input"
+                placeholder={isVision ? '针对这张截图继续追问… (Enter)' : '针对这段内容追问一句… (Enter)'}
+                value={followup}
+                onChange={(e) => setFollowup(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="icon-btn"
+                disabled={!followup.trim() || streaming}
+                title="发送追问"
+              >
+                <Send size={13} />
+              </button>
+            </form>
+          )}
 
           <div className="footer-meta">
             <span className="channel-tag">
@@ -474,7 +641,7 @@ export function ResultView() {
                 type="button"
                 className="btn btn-sm"
                 onClick={() => void rerun({ bypassCache: true })}
-                disabled={streaming}
+                disabled={streaming || (isInput && !inputDraft.trim())}
                 title="重新生成"
               >
                 <RotateCcw size={12} />
@@ -489,7 +656,7 @@ export function ResultView() {
                 {copied ? <Check size={12} /> : <Copy size={12} />}
                 {copied ? '已复制' : '复制'}
               </button>
-              {!isVision && session?.editable && (
+              {!isVision && !isInput && session?.editable && (
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"

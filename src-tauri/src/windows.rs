@@ -1,4 +1,7 @@
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Theme, WebviewWindow};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Theme, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
+};
 
 /// Detect the real OS light/dark theme directly from OS settings (avoids WebView2 transparent window reporting light).
 pub fn detect_system_theme() -> &'static str {
@@ -272,14 +275,134 @@ pub fn hide_result(app: &AppHandle) {
     });
 }
 
-pub fn open_settings_window(app: &AppHandle) {
+/// Open Settings lazily: if already open, focus it; otherwise build on-demand off the IPC thread.
+/// When closed, Settings genuinely destroys its WebView2/WKWebView process (0 idle Settings RAM).
+pub fn open_settings_window(app: &AppHandle, theme_pref: &str) {
+    let resolved = resolve_effective_theme(theme_pref);
+    let native_theme = if resolved == "dark" {
+        Theme::Dark
+    } else {
+        Theme::Light
+    };
+
+    if app.get_webview_window("settings").is_some() {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_handle.get_webview_window("settings") {
+                let _ = win.set_theme(Some(native_theme));
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        });
+        return;
+    }
+
     let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    std::thread::spawn(move || {
         if let Some(win) = app_handle.get_webview_window("settings") {
             let _ = win.show();
-            let _ = win.unminimize();
             let _ = win.set_focus();
+            return;
         }
+        let Ok(win) = WebviewWindowBuilder::new(
+            &app_handle,
+            "settings",
+            WebviewUrl::App("index.html?view=settings".into()),
+        )
+        .title("轻划 PickBar · 设置")
+        .inner_size(580.0, 660.0)
+        .min_inner_size(490.0, 520.0)
+        .center()
+        .resizable(true)
+        .visible(true)
+        .focused(true)
+        .build()
+        else {
+            return;
+        };
+
+        let _ = win.set_theme(Some(native_theme));
+
+        // On close: clean up any hidden inline QR login webview, then let Settings destroy itself to free 100% RAM!
+        let h_close = app_handle.clone();
+        win.on_window_event(move |ev| {
+            if let tauri::WindowEvent::CloseRequested { .. } = ev {
+                if let Some(lw) = h_close.get_webview_window("doubao-login") {
+                    if !lw.is_visible().unwrap_or(true) {
+                        crate::doubao::cancel_login_window(
+                            &h_close,
+                            &h_close.state::<crate::AppState>().doubao,
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Position a floating window (such as standalone Quick Input) neatly near the center of the active monitor.
+pub fn position_center_active_monitor(
+    app: &AppHandle,
+    label: &'static str,
+    logical_w: f64,
+    logical_h: f64,
+) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = app_handle.get_webview_window(label) else {
+            return;
+        };
+
+        let mut scale = win.scale_factor().unwrap_or(1.0);
+        let mut mon_x = 0i32;
+        let mut mon_y = 0i32;
+        let mut mon_w = 1920i32;
+        let mut mon_h = 1080i32;
+
+        if let Ok(Some(m)) = app_handle.primary_monitor() {
+            scale = m.scale_factor();
+            mon_x = m.position().x;
+            mon_y = m.position().y;
+            mon_w = m.size().width as i32;
+            mon_h = m.size().height as i32;
+        }
+
+        // Prefer the monitor under the current mouse cursor on Windows
+        #[cfg(target_os = "windows")]
+        {
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+                if let Ok(monitors) = app_handle.available_monitors() {
+                    for m in monitors {
+                        let pos = m.position();
+                        let size = m.size();
+                        if pt.x >= pos.x
+                            && pt.x < pos.x + size.width as i32
+                            && pt.y >= pos.y
+                            && pt.y < pos.y + size.height as i32
+                        {
+                            scale = m.scale_factor();
+                            mon_x = pos.x;
+                            mon_y = pos.y;
+                            mon_w = size.width as i32;
+                            mon_h = size.height as i32;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let phys_w = (logical_w * scale).round() as i32;
+        let phys_h = (logical_h * scale).round() as i32;
+        let x = mon_x + (mon_w - phys_w) / 2;
+        let y = mon_y + ((mon_h - phys_h) as f64 * 0.36).round() as i32;
+
+        let _ = win.set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let _ = win.show();
+        let _ = win.set_focus();
     });
 }
 

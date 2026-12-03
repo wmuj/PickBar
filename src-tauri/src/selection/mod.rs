@@ -73,6 +73,9 @@ pub fn start_listener(
 pub fn stop_listener() {
     #[cfg(target_os = "windows")]
     windows::stop_listener();
+
+    #[cfg(target_os = "macos")]
+    macos::stop_listener();
 }
 
 pub fn capture_selection_now() -> Option<SelectionPayload> {

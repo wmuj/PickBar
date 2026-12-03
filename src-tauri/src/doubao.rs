@@ -761,8 +761,21 @@ pub async fn run_ai_stream(
             match stream_openai_compatible(&rt.http, &cfg, &prompt, &request_id, &app, &mut cancel_rx).await {
                 Ok(full_text) => {
                     if is_cacheable {
-                        rt.cache_put(cache_key, full_text);
+                        rt.cache_put(cache_key, full_text.clone());
                     }
+                    if followup.is_none() {
+                        app.state::<crate::AppState>().history.record(
+                            &app,
+                            "text",
+                            &action,
+                            &text,
+                            &full_text,
+                            &target_lang,
+                        );
+                    }
+                    app.state::<crate::AppState>()
+                        .diag
+                        .push(&format!("ai_stream ok via openai action={}", action));
                     *rt.last_channel.lock().unwrap() = "openai".to_string();
                     emit(StreamEventPayload {
                         request_id,
@@ -826,8 +839,21 @@ pub async fn run_ai_stream(
                 {
                     Ok((full_text, conv_id)) => {
                         if is_cacheable {
-                            rt.cache_put(cache_key, full_text);
+                            rt.cache_put(cache_key, full_text.clone());
                         }
+                        if followup.is_none() {
+                            app.state::<crate::AppState>().history.record(
+                                &app,
+                                "text",
+                                &action,
+                                &text,
+                                &full_text,
+                                &target_lang,
+                            );
+                        }
+                        app.state::<crate::AppState>()
+                            .diag
+                            .push(&format!("ai_stream ok via doubao_http action={}", action));
                         *rt.last_channel.lock().unwrap() = "doubao_http".to_string();
                         rt.emit_status(&app);
                         emit(StreamEventPayload {
@@ -917,8 +943,21 @@ pub async fn run_ai_stream(
                 {
                     Ok((full_text, conv_id)) => {
                         if is_cacheable {
-                            rt.cache_put(cache_key, full_text);
+                            rt.cache_put(cache_key, full_text.clone());
                         }
+                        if followup.is_none() {
+                            app.state::<crate::AppState>().history.record(
+                                &app,
+                                "text",
+                                &action,
+                                &text,
+                                &full_text,
+                                &target_lang,
+                            );
+                        }
+                        app.state::<crate::AppState>()
+                            .diag
+                            .push(&format!("ai_stream ok via doubao_webview action={}", action));
                         *rt.last_channel.lock().unwrap() = "doubao_webview".to_string();
                         rt.emit_status(&app);
                         emit(StreamEventPayload {
@@ -1921,15 +1960,30 @@ pub async fn run_vision_stream(
         )
         .await
         {
-            Ok(()) => emit(StreamEventPayload {
-                request_id,
-                kind: "done".to_string(),
-                text: None,
-                channel: Some("openai".to_string()),
-                conversation_id: None,
-                error_code: None,
-                error: None,
-            }),
+            Ok(full_text) => {
+                if followup.is_none() {
+                    app.state::<crate::AppState>().history.record(
+                        &app,
+                        "vision",
+                        &action,
+                        "[截图识图]",
+                        &full_text,
+                        &target_lang,
+                    );
+                }
+                app.state::<crate::AppState>()
+                    .diag
+                    .push(&format!("vision ok via openai action={}", action));
+                emit(StreamEventPayload {
+                    request_id,
+                    kind: "done".to_string(),
+                    text: None,
+                    channel: Some("openai".to_string()),
+                    conversation_id: None,
+                    error_code: None,
+                    error: None,
+                })
+            }
             Err(DoubaoStreamErr::Cancelled) => {}
             Err(e) => emit(StreamEventPayload {
                 request_id,
@@ -2178,6 +2232,7 @@ pub async fn run_vision_stream(
     let mut buffer = String::new();
     let mut current_event = String::new();
     let mut parser = DoubaoSseState::default();
+    let mut full_text = String::new();
 
     loop {
         let next_chunk = tokio::select! {
@@ -2208,15 +2263,18 @@ pub async fn run_vision_stream(
                     continue;
                 }
                 match parser.process_event(&current_event, data_str) {
-                    Ok(Some(delta)) => emit(StreamEventPayload {
-                        request_id: request_id.clone(),
-                        kind: "delta".to_string(),
-                        text: Some(delta),
-                        channel: Some("doubao_vision".to_string()),
-                        conversation_id: None,
-                        error_code: None,
-                        error: None,
-                    }),
+                    Ok(Some(delta)) => {
+                        full_text.push_str(&delta);
+                        emit(StreamEventPayload {
+                            request_id: request_id.clone(),
+                            kind: "delta".to_string(),
+                            text: Some(delta),
+                            channel: Some("doubao_vision".to_string()),
+                            conversation_id: None,
+                            error_code: None,
+                            error: None,
+                        });
+                    }
                     Ok(None) => {}
                     Err(DoubaoStreamErr::AuthExpired(msg)) => {
                         emit(StreamEventPayload {
@@ -2259,6 +2317,20 @@ pub async fn run_vision_stream(
         }
     }
 
+    if followup.is_none() && !full_text.trim().is_empty() {
+        app.state::<crate::AppState>().history.record(
+            &app,
+            "vision",
+            &action,
+            "[截图识图]",
+            &full_text,
+            &target_lang,
+        );
+    }
+    app.state::<crate::AppState>()
+        .diag
+        .push(&format!("vision ok via doubao_vision action={}", action));
+
     emit(StreamEventPayload {
         request_id,
         kind: "done".to_string(),
@@ -2278,7 +2350,7 @@ async fn stream_openai_vision(
     request_id: &str,
     app: &AppHandle,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), DoubaoStreamErr> {
+) -> Result<String, DoubaoStreamErr> {
     let base = cfg.openai.base_url.trim_end_matches('/');
     let endpoint = if base.ends_with("/chat/completions") {
         base.to_string()
@@ -2321,6 +2393,7 @@ async fn stream_openai_vision(
 
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
+    let mut full_text = String::new();
     loop {
         let next_chunk = tokio::select! {
             _ = cancel_rx.changed() => return Err(DoubaoStreamErr::Cancelled),
@@ -2334,7 +2407,7 @@ async fn stream_openai_vision(
             buffer.drain(..=pos);
             let Some(data) = line.strip_prefix("data:") else { continue; };
             let data = data.trim();
-            if data == "[DONE]" { return Ok(()); }
+            if data == "[DONE]" { return Ok(full_text); }
             if let Ok(v) = serde_json::from_str::<Value>(data) {
                 if let Some(delta) = v
                     .get("choices")
@@ -2344,6 +2417,7 @@ async fn stream_openai_vision(
                     .and_then(Value::as_str)
                 {
                     if !delta.is_empty() {
+                        full_text.push_str(delta);
                         let _ = app.emit("ai:stream", StreamEventPayload {
                             request_id: request_id.to_string(),
                             kind: "delta".to_string(),
@@ -2358,7 +2432,7 @@ async fn stream_openai_vision(
             }
         }
     }
-    Ok(())
+    Ok(full_text)
 }
 
 #[cfg(test)]

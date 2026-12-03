@@ -5,11 +5,17 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -353,10 +359,12 @@ fn read_foreground_selection(
 
     let app_name = get_process_exe_name(pid);
     let lower_app = app_name.to_lowercase();
-    if excluded_apps
-        .iter()
-        .any(|ex| !ex.is_empty() && lower_app == ex.to_lowercase())
-    {
+    let app_stem = lower_app.trim_end_matches(".exe");
+    if excluded_apps.iter().any(|ex| {
+        let e = ex.trim().to_lowercase();
+        let e_stem = e.trim_end_matches(".exe").trim_end_matches(".app");
+        !e_stem.is_empty() && (lower_app == e || app_stem == e_stem)
+    }) {
         return None;
     }
 
@@ -514,6 +522,136 @@ fn send_ctrl_chord(vk: VIRTUAL_KEY) {
     }
 }
 
+/// Safe allowlist of HGLOBAL-backed clipboard formats (text, images, Explorer file drops, HTML, RTF).
+/// Avoids non-HGLOBAL GDI handles and arbitrary third-party OLE delayed-render formats.
+fn is_safe_hglobal_format(fmt: u32) -> bool {
+    // Standard HGLOBAL formats: CF_TEXT(1), CF_OEMTEXT(7), CF_DIB(8), CF_UNICODETEXT(13), CF_HDROP(15), CF_LOCALE(16), CF_DIBV5(17)
+    if matches!(fmt, 1 | 7 | 8 | 13 | 15 | 16 | 17) {
+        return true;
+    }
+    if fmt < 0xC000 {
+        return false;
+    }
+    let mut name_buf = [0u16; 128];
+    let len = unsafe { GetClipboardFormatNameW(fmt, &mut name_buf) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&name_buf[..len as usize]);
+    matches!(
+        name.as_str(),
+        "HTML Format"
+            | "Rich Text Format"
+            | "PNG"
+            | "image/png"
+            | "Preferred DropEffect"
+            | "FileNameW"
+            | "FileName"
+    )
+}
+
+struct ClipboardSnapshot {
+    formats: Vec<(u32, Vec<u8>)>,
+    /// True if clipboard contained a giant (>32 MB) payload we chose not to clone/disturb
+    aborted_huge: bool,
+}
+
+const MAX_CLIPBOARD_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+
+fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
+    unsafe {
+        // Retry briefly if another app holds the clipboard lock
+        let mut opened = false;
+        for _ in 0..4 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        if !opened {
+            return None;
+        }
+
+        let mut formats = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut aborted_huge = false;
+        let mut fmt = EnumClipboardFormats(0);
+
+        while fmt != 0 {
+            if is_safe_hglobal_format(fmt) {
+                if let Ok(handle) = GetClipboardData(fmt) {
+                    if !handle.0.is_null() {
+                        let hglobal = HGLOBAL(handle.0);
+                        let sz = GlobalSize(hglobal);
+                        if sz > 0 {
+                            if total_bytes + sz > MAX_CLIPBOARD_SNAPSHOT_BYTES {
+                                aborted_huge = true;
+                                break;
+                            }
+                            let ptr = GlobalLock(hglobal);
+                            if !ptr.is_null() {
+                                let slice = std::slice::from_raw_parts(ptr as *const u8, sz);
+                                formats.push((fmt, slice.to_vec()));
+                                total_bytes += sz;
+                                let _ = GlobalUnlock(hglobal);
+                            }
+                        }
+                    }
+                }
+            }
+            fmt = EnumClipboardFormats(fmt);
+        }
+
+        let _ = CloseClipboard();
+        Some(ClipboardSnapshot {
+            formats,
+            aborted_huge,
+        })
+    }
+}
+
+fn restore_clipboard(snap: ClipboardSnapshot) {
+    if snap.aborted_huge {
+        return;
+    }
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
+            return;
+        }
+
+        if EmptyClipboard().is_ok() {
+            for (fmt, data) in snap.formats {
+                if data.is_empty() {
+                    continue;
+                }
+                if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
+                    let dst = GlobalLock(hmem);
+                    if !dst.is_null() {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, data.len());
+                        let _ = GlobalUnlock(hmem);
+                        if SetClipboardData(fmt, HANDLE(hmem.0)).is_err() {
+                            let _ = GlobalFree(hmem);
+                        }
+                    } else {
+                        let _ = GlobalFree(hmem);
+                    }
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+    }
+}
+
 fn try_read_via_ctrl_c() -> Option<String> {
     for _ in 0..8 {
         if !is_modifier_down() {
@@ -525,8 +663,14 @@ fn try_read_via_ctrl_c() -> Option<String> {
         return None;
     }
 
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    let prev_text = clipboard.get_text().ok();
+    // Snapshot all text, images (CF_DIB/PNG), copied files (CF_HDROP), HTML & RTF before touching clipboard
+    let snap = snapshot_clipboard();
+    if let Some(ref s) = snap {
+        if s.aborted_huge {
+            return None;
+        }
+    }
+
     let seq_before = unsafe { GetClipboardSequenceNumber() };
 
     send_ctrl_chord(VIRTUAL_KEY(0x43)); // 'C'
@@ -544,18 +688,18 @@ fn try_read_via_ctrl_c() -> Option<String> {
         return None;
     }
 
-    let captured = clipboard.get_text().ok();
+    let captured = arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
 
-    if let Some(old) = prev_text {
-        let _ = clipboard.set_text(old);
+    if let Some(s) = snap {
+        restore_clipboard(s);
     }
 
     captured
 }
 
 pub fn paste_replacement(text: &str) -> Result<(), String> {
+    let snap = snapshot_clipboard();
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("无法访问剪贴板: {}", e))?;
-    let prev_text = clipboard.get_text().ok();
     clipboard
         .set_text(text.to_string())
         .map_err(|e| format!("写入剪贴板失败: {}", e))?;
@@ -570,12 +714,10 @@ pub fn paste_replacement(text: &str) -> Result<(), String> {
     thread::sleep(Duration::from_millis(80));
     send_ctrl_chord(VIRTUAL_KEY(0x56)); // 'V'
 
-    if let Some(old) = prev_text {
+    if let Some(s) = snap {
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(220));
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                let _ = cb.set_text(old);
-            }
+            thread::sleep(Duration::from_millis(240));
+            restore_clipboard(s);
         });
     }
     Ok(())

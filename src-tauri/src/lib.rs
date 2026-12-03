@@ -1,5 +1,7 @@
 mod config;
+mod diag;
 mod doubao;
+mod history;
 mod prompts;
 mod screenshot;
 mod selection;
@@ -7,11 +9,13 @@ mod tts;
 mod windows;
 
 use config::{load_config, load_doubao_session, save_config, AppConfig, DoubaoStatus};
+use diag::{is_newer_semver, DiagLog, UpdateCheckResult};
 use doubao::{
     cancel_login_window, logout_doubao, open_captcha_window, open_login_window, probe_doubao,
     reveal_login_window, run_ai_stream, run_vision_stream, spawn_worker_idle_watchdog,
     CachedVisionImage, DoubaoRuntime, QrLoginEvent, WorkerChunkMsg,
 };
+use history::{HistoryItem, HistoryStore};
 use prompts::resolve_target_language;
 use screenshot::{capture_virtual_screen, crop_session_region, ScreenCaptureSession};
 use selection::{
@@ -35,6 +39,8 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub doubao: Arc<DoubaoRuntime>,
     pub selection_ctrl: Arc<SelectionControl>,
+    pub history: Arc<HistoryStore>,
+    pub diag: Arc<DiagLog>,
     pub last_selection: Mutex<Option<SelectionPayload>>,
     pub active_capture: Mutex<Option<ScreenCaptureSession>>,
     pub result_pinned: AtomicBool,
@@ -52,6 +58,7 @@ pub struct RunActionRequest {
     pub conversation_id: Option<String>,
     pub bypass_cache: Option<bool>,
     pub editable: Option<bool>,
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +160,10 @@ fn update_config(
 
     if old.capture_shortcut != next.capture_shortcut {
         let _ = register_capture_shortcut(&app, &old.capture_shortcut, &next.capture_shortcut);
+    }
+
+    if old.input_shortcut != next.input_shortcut {
+        let _ = register_input_shortcut(&app, &old.input_shortcut, &next.input_shortcut);
     }
 
     *state.config.lock().unwrap() = next.clone();
@@ -325,7 +336,7 @@ fn trigger_toolbar_action(
 
     let open_payload = ResultOpenPayload {
         request_id: request_id.clone(),
-        mode: "text".to_string(),
+        mode: req.mode.unwrap_or_else(|| "text".to_string()),
         action: req.action.clone(),
         text: req.text.clone(),
         target_lang: target_lang.clone(),
@@ -608,7 +619,127 @@ fn replace_selection_text(
 fn open_settings(app: AppHandle) {
     let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
     windows::apply_theme_to_all_windows(&app, &pref);
-    windows::open_settings_window(&app);
+    windows::open_settings_window(&app, &pref);
+}
+
+#[tauri::command]
+fn open_quick_input(app: AppHandle) {
+    open_quick_input_window(&app);
+}
+
+#[tauri::command]
+fn list_history(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    starred_only: Option<bool>,
+    limit: Option<usize>,
+) -> Vec<HistoryItem> {
+    state
+        .history
+        .list(query.as_deref(), starred_only.unwrap_or(false), limit.unwrap_or(100))
+}
+
+#[tauri::command]
+fn toggle_history_star(app: AppHandle, state: State<'_, AppState>, id: String) -> Option<bool> {
+    state.history.toggle_star(&app, &id)
+}
+
+#[tauri::command]
+fn delete_history_item(app: AppHandle, state: State<'_, AppState>, id: String) {
+    state.history.delete(&app, &id);
+}
+
+#[tauri::command]
+fn clear_history(app: AppHandle, state: State<'_, AppState>, include_starred: Option<bool>) {
+    state.history.clear(&app, include_starred.unwrap_or(false));
+}
+
+#[tauri::command]
+fn export_history(
+    state: State<'_, AppState>,
+    format: String,
+    starred_only: Option<bool>,
+) -> Result<String, String> {
+    let exported = state
+        .history
+        .export_formatted(&format, starred_only.unwrap_or(false));
+    if exported.trim().is_empty() {
+        return Err("暂无可导出的历史或生词记录".to_string());
+    }
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set_text(exported.clone()).map_err(|e| e.to_string())?;
+    Ok(exported)
+}
+
+#[tauri::command]
+fn get_diagnostic_report(app: AppHandle, state: State<'_, AppState>) -> String {
+    let cfg = state.config.lock().unwrap().clone();
+    let status = state.doubao.status(&app);
+    let (total, starred) = state.history.counts();
+    state.diag.build_report(&cfg, &status, total, starred)
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    state: State<'_, AppState>,
+    repo: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let slug = repo
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "pickbar/pickbar".to_string());
+    let url = format!("https://api.github.com/repos/{}/releases/latest", slug);
+    let resp = state
+        .doubao
+        .http
+        .get(&url)
+        .header("User-Agent", format!("PickBar/{}", current))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("网络检查失败（可稍后重试）：{}", e))?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: current,
+            has_update: false,
+            release_url: format!("https://github.com/{}/releases", slug),
+            notes: "当前为最新本地构建版（仓库尚未发布公开 Release）。".to_string(),
+        });
+    }
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases 返回 HTTP {}", resp.status()));
+    }
+
+    let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or(&current)
+        .to_string();
+    let html_url = v
+        .get("html_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let notes = v
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(240)
+        .collect::<String>();
+
+    let has_update = is_newer_semver(&current, &tag);
+    Ok(UpdateCheckResult {
+        current_version: current,
+        latest_version: tag,
+        has_update,
+        release_url: html_url,
+        notes,
+    })
 }
 
 #[tauri::command]
@@ -630,20 +761,52 @@ fn get_latest_selection(state: State<'_, AppState>) -> Option<SelectionPayload> 
 // Helper routines
 // ---------------------------------------------------------------------------
 
+fn open_quick_input_window(app: &AppHandle) {
+    windows::hide_toolbar(app);
+    let state = app.state::<AppState>();
+    let cfg = state.config.lock().unwrap().clone();
+    windows::apply_theme_to_all_windows(app, &cfg.theme);
+
+    let target_lang = if cfg.default_target_lang == "auto" {
+        "zh".to_string()
+    } else {
+        cfg.default_target_lang.clone()
+    };
+
+    windows::position_center_active_monitor(app, "result", 500.0, 440.0);
+
+    let open_payload = ResultOpenPayload {
+        request_id: Uuid::new_v4().to_string(),
+        mode: "input".to_string(),
+        action: "translate".to_string(),
+        text: String::new(),
+        target_lang,
+        editable: false,
+        is_word: false,
+        image_data_url: None,
+    };
+    let _ = app.emit("result:open", open_payload);
+}
+
 fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     windows::hide_toolbar(app);
     windows::hide_result(app);
 
     if let Some(existing) = app.get_webview_window("capture") {
         let _ = existing.destroy();
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(45));
     }
 
     // Brief pause so floating toolbar/result windows disappear from the desktop screenshot
-    std::thread::sleep(Duration::from_millis(70));
+    std::thread::sleep(Duration::from_millis(55));
 
+    let t0 = std::time::Instant::now();
     let sess = capture_virtual_screen()?;
+    let capture_ms = t0.elapsed().as_millis();
     let (ox, oy, w, h) = (sess.origin_x, sess.origin_y, sess.width, sess.height);
+    app.state::<AppState>()
+        .diag
+        .push(&format!("screen_capture {}x{} in {}ms", w, h, capture_ms));
     *app.state::<AppState>().active_capture.lock().unwrap() = Some(sess);
 
     WebviewWindowBuilder::new(
@@ -664,7 +827,7 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     // Safety fallback in case CaptureView img onLoad fires before IPC listener is ready
     let app_fb = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(320)).await;
+        tokio::time::sleep(Duration::from_millis(260)).await;
         if let Some(win) = app_fb.get_webview_window("capture") {
             if !win.is_visible().unwrap_or(false) {
                 windows::position_capture_window(&app_fb, ox, oy, w, h);
@@ -750,6 +913,24 @@ fn register_capture_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(
     .map_err(|e| format!("注册截图快捷键 {} 失败: {}", trimmed, e))
 }
 
+fn register_input_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    if !old.trim().is_empty() {
+        let _ = gs.unregister(old);
+    }
+    let trimmed = next.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let app_handle = app.clone();
+    gs.on_shortcut(trimmed, move |_app, _shortcut, event| {
+        if event.state() == ShortcutState::Pressed {
+            open_quick_input_window(&app_handle);
+        }
+    })
+    .map_err(|e| format!("注册独立查词快捷键 {} 失败: {}", trimmed, e))
+}
+
 fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
     let toggle_item = CheckMenuItem::with_id(
         app,
@@ -757,6 +938,13 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
         "启用划词工具栏",
         true,
         initial_enabled,
+        None::<&str>,
+    )?;
+    let input_item = MenuItem::with_id(
+        app,
+        "quick_input",
+        "独立输入查词 / 翻译 (Alt+Q)",
+        true,
         None::<&str>,
     )?;
     let capture_item = MenuItem::with_id(
@@ -767,7 +955,7 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
         None::<&str>,
     )?;
     let login_item = MenuItem::with_id(app, "doubao_login", "扫码登录豆包账号", true, None::<&str>)?;
-    let settings_item = MenuItem::with_id(app, "open_settings", "偏好设置", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "open_settings", "偏好设置与生词本", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出轻划 PickBar", true, None::<&str>)?;
 
@@ -775,6 +963,7 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
         app,
         &[
             &toggle_item,
+            &input_item,
             &capture_item,
             &login_item,
             &settings_item,
@@ -809,6 +998,9 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
                 *state.config.lock().unwrap() = cfg.clone();
                 let _ = app.emit("config:changed", &cfg);
             }
+            "quick_input" => {
+                open_quick_input_window(app);
+            }
             "capture_ocr" => {
                 let app_handle = app.clone();
                 std::thread::spawn(move || {
@@ -818,16 +1010,18 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
             }
             "doubao_login" => {
                 let app_handle = app.clone();
+                let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
                 let rt = app.state::<AppState>().doubao.clone();
-                windows::open_settings_window(&app_handle);
+                windows::open_settings_window(&app_handle, &pref);
                 std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
                     let _ = open_login_window(&app_handle, rt, false, true);
                 });
             }
             "open_settings" => {
                 let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
                 windows::apply_theme_to_all_windows(app, &pref);
-                windows::open_settings_window(app);
+                windows::open_settings_window(app, &pref);
             }
             "quit" => {
                 quit_pickbar(app);
@@ -844,7 +1038,7 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
                 let app = tray.app_handle();
                 let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
                 windows::apply_theme_to_all_windows(app, &pref);
-                windows::open_settings_window(app);
+                windows::open_settings_window(app, &pref);
             }
         })
         .build(app)?;
@@ -855,10 +1049,28 @@ fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std:
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("pickbarcap", |ctx, _req| {
+            let app = ctx.app_handle();
+            let (bytes, mime) = app
+                .state::<AppState>()
+                .active_capture
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| (s.preview_bytes.clone(), s.preview_mime))
+                .unwrap_or_else(|| (Vec::new(), "application/octet-stream"));
+            tauri::http::Response::builder()
+                .status(if bytes.is_empty() { 404 } else { 200 })
+                .header("Content-Type", mime)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Cache-Control", "no-store")
+                .body(bytes)
+                .unwrap()
+        })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let pref = app.state::<AppState>().config.lock().unwrap().theme.clone();
             windows::apply_theme_to_all_windows(app, &pref);
-            windows::open_settings_window(app);
+            windows::open_settings_window(app, &pref);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -876,37 +1088,21 @@ pub fn run() {
                 cfg.enabled,
                 cfg.excluded_apps.clone(),
             ));
+            let history_store = Arc::new(HistoryStore::load(&handle));
+            let diag_log = Arc::new(DiagLog::new());
 
             app.manage(AppState {
                 config: Mutex::new(cfg.clone()),
                 doubao: doubao_rt.clone(),
                 selection_ctrl: selection_ctrl.clone(),
+                history: history_store,
+                diag: diag_log,
                 last_selection: Mutex::new(None),
                 active_capture: Mutex::new(None),
                 result_pinned: AtomicBool::new(false),
                 is_quitting: AtomicBool::new(false),
                 tray_enabled_item: Mutex::new(None),
             });
-
-            // Hide settings to tray on X click, EXCEPT when the app is actually quitting!
-            if let Some(settings_win) = app.get_webview_window("settings") {
-                let w = settings_win.clone();
-                let h = handle.clone();
-                settings_win.on_window_event(move |ev| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
-                        if !h.state::<AppState>().is_quitting.load(Ordering::SeqCst) {
-                            api.prevent_close();
-                            // Destroy any hidden inline QR login webview when user closes settings
-                            if let Some(lw) = h.get_webview_window("doubao-login") {
-                                if !lw.is_visible().unwrap_or(true) {
-                                    cancel_login_window(&h, &h.state::<AppState>().doubao);
-                                }
-                            }
-                            let _ = w.hide();
-                        }
-                    }
-                });
-            }
 
             if let Some(toolbar_win) = app.get_webview_window("toolbar") {
                 windows::configure_no_activate_window(&toolbar_win);
@@ -919,10 +1115,15 @@ pub fn run() {
             // Setup tray icon & menu
             setup_tray(&handle, cfg.enabled)?;
 
-            // Register fallback manual shortcut & screenshot OCR shortcut
+            // Register fallback manual shortcut, screenshot OCR shortcut & standalone quick input shortcut
             let _ = register_manual_shortcut(&handle, "", &cfg.shortcut);
             if cfg.capture_shortcut.trim() != cfg.shortcut.trim() {
                 let _ = register_capture_shortcut(&handle, "", &cfg.capture_shortcut);
+            }
+            if cfg.input_shortcut.trim() != cfg.shortcut.trim()
+                && cfg.input_shortcut.trim() != cfg.capture_shortcut.trim()
+            {
+                let _ = register_input_shortcut(&handle, "", &cfg.input_shortcut);
             }
 
             // Start idle watchdog for on-demand signing worker (auto-destroys after 90s idle)
@@ -990,10 +1191,10 @@ pub fn run() {
                 }),
             );
 
-            // First-run onboarding: if Doubao isn't logged in and no OpenAI key configured, show Settings cleanly
+            // First-run onboarding: if Doubao isn't logged in and no OpenAI key configured, lazily open Settings
             let has_openai_key = !cfg.openai.api_key.trim().is_empty();
             if !is_logged_in && !has_openai_key {
-                windows::open_settings_window(&handle);
+                windows::open_settings_window(&handle, &cfg.theme);
             }
 
             Ok(())
@@ -1023,6 +1224,14 @@ pub fn run() {
             cancel_screen_capture,
             submit_screen_capture,
             rerun_vision_action,
+            open_quick_input,
+            list_history,
+            toggle_history_star,
+            delete_history_item,
+            clear_history,
+            export_history,
+            get_diagnostic_report,
+            check_for_updates,
             cancel_ai_stream,
             set_result_pinned,
             hide_toolbar_window,
@@ -1033,6 +1242,14 @@ pub fn run() {
             get_platform_info,
             get_latest_selection,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running PickBar");
+        .build(tauri::generate_context!())
+        .expect("error while building PickBar")
+        .run(|app, event| {
+            // Because Settings genuinely destroys on close to free RAM, prevent accidental app exit unless user clicked Quit.
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !app.state::<AppState>().is_quitting.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }

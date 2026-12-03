@@ -29,7 +29,7 @@ jobs:
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 10
+          version: 11
 
       - uses: actions/setup-node@v4
         with:
@@ -45,7 +45,7 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install frontend dependencies
-        run: pnpm install
+        run: pnpm install --frozen-lockfile || pnpm install
 
       - name: Build Tauri bundles
         uses: tauri-apps/tauri-action@v0
@@ -54,7 +54,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'PickBar v__VERSION__'
-          releaseBody: '轻划 PickBar 跨平台超轻量 AI 划词工具栏（Windows / macOS）。'
+          releaseBody: '轻划 PickBar 跨平台超轻量 AI 划词 / 4K 极速截图识图 / 豆包原生神经语音 / 独立查词与生词本（Windows & macOS）。'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

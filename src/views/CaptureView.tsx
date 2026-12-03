@@ -157,7 +157,7 @@ export function CaptureView() {
     >
       {session && (
         <img
-          src={session.previewDataUrl}
+          src={session.previewUrl}
           alt=""
           className="capture-bg"
           draggable={false}
