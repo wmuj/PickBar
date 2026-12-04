@@ -54,7 +54,7 @@ AI 流式通道（Rust 异步调度）
 ## 安装与使用
 
 ### 下载安装包
-前往 GitHub Releases 下载对应平台包：
+前往 [GitHub Releases](https://github.com/wmuj/PickBar/releases) 下载对应平台包：
 - **Windows**：`PickBar_*_x64-setup.exe` 或 `.msi`（依赖 Windows 10/11 自带的 Edge WebView2）
 - **macOS**：`PickBar_*_aarch64.dmg`（Apple Silicon）或 `PickBar_*_x64.dmg`（Intel）
   > macOS 首次使用请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 **PickBar**。

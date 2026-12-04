@@ -688,7 +688,7 @@ async fn check_for_updates(
     let slug = repo
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "pickbar/pickbar".to_string());
+        .unwrap_or_else(|| "wmuj/PickBar".to_string());
     let url = format!("https://api.github.com/repos/{}/releases/latest", slug);
     let resp = state
         .doubao
