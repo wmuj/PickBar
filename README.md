@@ -1,95 +1,249 @@
-# 轻划 · PickBar
+<div align="center">
 
-> **超轻量跨平台 AI 划词工具栏（Windows / macOS）**——只做「划词」这一件事，拒绝臃肿大客户端。
+# ✨ 轻划 · PickBar
+### `PickBar` · Ultra-Lightweight Cross-Platform AI Selection, Vision OCR & Neural TTS Bar
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB.svg)](https://v2.tauri.app/)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-lightgrey.svg)](#安装与使用)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB?style=for-the-badge&logo=tauri&logoColor=white)](https://v2.tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-Native-000000?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0078D6?style=for-the-badge)](https://github.com/wmuj/PickBar/releases)
+[![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
+[![Community](https://img.shields.io/badge/Community-LINUX%20DO-24292e?style=for-the-badge&logo=linux&logoColor=white)](https://linux.do)
+[![GitHub stars](https://img.shields.io/github/stars/wmuj/PickBar?style=for-the-badge&color=gold)](https://github.com/wmuj/PickBar/stargazers)
 
-## 为什么做 PickBar？
+<br/>
 
-很多桌面 AI 客户端自带了很好用的全局划词工具栏，但为了一个划词功能，却不得不让几百 MB 甚至上 GB 内存的主客户端常驻后台。而市面上多数开源划词工具要么基于重型 Electron，要么必须自备付费 API Key。
+**⚡️ 安装包仅 2.35 MB · 私有内存 8.23 MB · 页内扫码即销毁（0 后台浏览器常驻）· 零缓冲流式 + 豆包原生神经语音 + 4K 瞬冻截图识图 ⚡️**
 
-**PickBar（轻划）** 基于 **Tauri v2（Rust + 系统原生 WebView）** 从零构建，只聚焦极致的划词体验：
+[💡 项目初衷](#-项目初衷) •
+[🥊 方案对比](#-方案对比为什么做-pickbar) •
+[🧠 核心特性](#-核心特性与工程亮点) •
+[🏗️ 系统架构](#-系统工程架构) •
+[🚀 快速上手](#-快速上手) •
+[⌨️ 快捷键一览](#️-默认快捷键一览) •
+[❓ 常见问题](#-常见问题-faq) •
+[⚖️ 免责声明](#️-免责声明-disclaimer) •
+[⭐ Star 趋势](#-star-history)
 
-- **极致轻巧 & 懒销毁内存管理**：复用 Windows WebView2 / macOS WKWebView，安装包仅 **`~2.3 MB`**、静默常驻私有内存 **`~8–9 MB`**；设置窗口打开时懒创建、关闭立即 `destroy()` 释放 100% 内存。
-- **页内直扫 & 扫码即销毁，平时 0 后台浏览器常驻**：
-  - 点击「扫码登录豆包」直接在设置页内嵌呈现豆包官方登录二维码（亦支持一键切网页/手机号登录）；
-  - 捕获登录凭据（含 `HttpOnly` Cookie）落盘后**立即 `destroy()` 销毁临时 WebView**，释放 100% 网页内存；
-  - 划词直连豆包桌面端零缓冲流式网关（`api5-normal-lq.doubao.com`，不污染聊天记录），纯 Rust HTTP 逐字秒出；仅在偶发触发字节风控时按需临时拉起隐藏签名通道，**闲置 90 秒自动销毁**。
-- **不抢焦点的极简悬浮栏 & 全格式剪贴板保护**：
-  - Windows 原生低级鼠标钩子 + **UI Automation 零剪贴板优先取词**；回退 `Ctrl+C` 时通过 Win32 原生多格式快照完整保护用户剪贴板里的**图片、文件拖拽、HTML 与纯文本**（绝不误冲）；窗口启用 `WS_EX_NOACTIVATE`，弹出不打断输入；
-  - macOS 原生 `CGEventTap` + `AXUIElement`（自动识别自窗口点击、黑名单进程与可编辑输入区）；
-  - 支持 **翻译 / 解释 / 总结 / AI 联网搜索 / 润色 / 朗读 / 复制**，编辑区选区自动置顶「润色」并支持一键**原位替换**；支持可视化应用屏蔽黑名单与按键组合录制器。
-- **豆包原生神经语音朗读（WebSocket 云端真人音质）**：
-  - 直连豆包原生 `ws-samantha.doubao.com` 神经语音流（ADTS AAC），支持 8 种中英音色与英文单词自动切原生英音，内置 32 条热词音频缓存（二次点击 0ms 秒播），离线/未登录自动无缝回退系统语音。
-- **4K 瞬冻跨平台截图识图 / OCR（默认 `Alt+S`）**：
-  - 采用零压缩内存 BMP + Tauri 自定义协议直出（砍掉全屏 PNG 压缩与 Base64 传输），按下快捷键毫秒级冻结屏幕框选，**直连豆包原生纯 HTTP 识图接口**完成「识图翻译 / 提取文字 OCR / 解释图片」，切模式与语言复用已上传图片零重复上传，框选完毕立即销毁遮罩窗。
-- **独立输入查词窗（默认 `Alt+Q`）+ 查词历史与生词收藏本**：
-  - 无需划词直接按 `Alt+Q` 唤出极速输入框（复用浮窗 0 额外内存），自动记录查词历史，支持星标收藏、浮窗快速回看、云端朗读与 **Anki TSV / Markdown 一键导出**。
-- **智能双向互译 & 词典卡片 & 备选 OpenAI API**：离线自动判断语种，划单个英文单词自动呈现紧凑词典卡片；随时可切换火山方舟、DeepSeek、OpenAI 或本地 Ollama，内置脱敏诊断报告与版本检查。
+</div>
 
 ---
 
-## 架构一览
+## 💡 项目初衷
+
+> **"我只想要一个顺手的全局 AI 划词工具栏，不想为了划几个词，在后台养着几百 MB 甚至上 GB 内存的重型客户端。"**
+
+很多桌面 AI 客户端自带了非常好用的划词翻译与识图功能，但代价是必须让庞大的主客户端常驻后台；而市面上绝大多数开源划词/翻译工具，要么基于重型 Electron + Playwright（动辄 150–400 MB 安装包、常驻数百 MB 内存），要么必须用户自备付费 API Key。
+
+**轻划 · PickBar** 基于 **Tauri v2（Rust 原生底层 + 系统自带 WebView）** 从零构建，只专注一件事——**把全局划词、截图识图、云端神经朗读与独立查词做到极致轻、极致快、开箱即用**：
+
+- **无须常驻任何官方重客户端，也不绑架后台浏览器**；
+- **既支持免 API Key 的豆包官方页内直扫**，也支持一键切换 **火山方舟 / DeepSeek / OpenAI / 本地 Ollama**；
+- **完全开源（MIT）**，所有登录凭据与历史生词仅保存在你本机目录，绝不经由任何第三方中转服务器。
+
+---
+
+## 🥊 方案对比：为什么做 PickBar？
+
+| 维度 | 官方重型 AI 客户端 | Electron / Playwright 开源同类 | 传统多源翻译工具 | 🌟 轻划 · PickBar (`v0.2.0`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **安装包体积** | 150 ~ 400 MB | 120 ~ 300 MB | 10 ~ 35 MB | **⚡ 仅 `2.35 MB`**（独立 exe `7.40 MB`） |
+| **静默常驻内存** | 300 MB ~ 1.2 GB | 250 ~ 800 MB | 30 ~ 120 MB | **⚡ Rust 主进程仅 `8.23 MB`**，设置窗关闭即销毁 |
+| **免 API Key AI 能力** | ✅ 完整能力（但主程序重） | ⚠️ 常驻隐藏浏览器吃内存 | ❌ 大多需自备付费 API Key | **🎯 页内直扫豆包 → 扫码即销毁（0 后台浏览器）** |
+| **流式响应速度** | 偶发缓冲 | 易被代理缓冲整段憋出 | 视 API 供应商而定 | **⚡ 直连零缓冲网关**（20–50ms 逐字流式 + 64 条热词 0ms 缓存） |
+| **语音朗读音质** | 云端神经语音 | 多为机械系统语音 | 需额外部署 / 付费 TTS | **🔊 直连豆包原生 WS 神经语音**（8 音色 + 英音自动切换 + 32 条缓存） |
+| **截图识图 / OCR** | ✅ 支持 | 多缺失或外挂大体积模型 | 需下载本地 OCR 模型或付费 Key | **📸 4K 零压缩 BMP 自定义协议瞬冻 + 豆包原生多模态**（同图切模式 0 重复上传） |
+| **剪贴板安全** | 视实现而定 | 常见覆盖用户原剪贴板图片 | 多数仅备份纯文本 | **🛡️ Win32 全格式快照保护**（文本 / 图片 / 文件拖拽 / HTML / RTF 全保） |
+
+---
+
+## 🧠 核心特性与工程亮点
+
+### 1. 页内直扫 & 扫码即销毁（0 后台浏览器常驻）
+- 点击「扫码登录豆包」直接在设置页内嵌渲染豆包官方二维码（同时支持一键切换网页/手机号登录）；
+- 捕获登录态（含 `HttpOnly` Cookie）落盘后**立即 `destroy()` 销毁临时 WebView**，释放 100% 网页内存；
+- 划词直连豆包桌面端零缓冲流式网关（`api5-normal-lq.doubao.com`，不污染豆包网页聊天记录）；仅在偶发触发风控校验时按需拉起临时签名通道，**闲置 90 秒自动销毁**。
+
+### 2. 豆包原生云端神经语音（WebSocket 真人音质）
+- Rust 原生直连 `wss://ws-samantha.doubao.com/samantha/audio/tts` 合成 ADTS AAC 音频流；
+- 划选英文单词/句子自动切换**豆包原生英文发音人**，内置 8 种中英音色与设置页一键试听；
+- 内置 **32 条音频 LRU 缓存**（二次点击喇叭 0ms 秒播），离线或未登录豆包时自动无缝回退系统语音。
+
+### 3. 4K 瞬冻跨平台截图识图 / OCR（`Alt+S`）
+- Windows 端通过原生 GDI `BitBlt` 单次分配 **54 字节零压缩 32-bit BMP**，经 Tauri 自定义协议 `pickbarcap` 直接喂给前端 `<img>`，彻底砍掉全屏 PNG 压缩与 10+ MB Base64 JSON IPC；macOS 端调用系统原生 `screencapture`；
+- 框选完毕立即销毁全屏遮罩窗并释放像素缓存（0 闲置内存）；
+- 纯 HTTP 两步上传直连豆包多模态流式接口，支持 **「识图翻译 / 提取文字 OCR / 解释图片」** 与多轮追问，同一张截图切换模式或目标语言**直接复用已上传 URI，零重复上传延迟**。
+
+### 4. 独立输入查词窗（`Alt+Q`）+ 查词历史与生词本
+- 无需划词，任意界面按下 `Alt+Q` 复用已有结果浮窗（**0 额外 WebView 内存**）弹出极速输入框，按 `Enter` 流式输出；
+- 自动记录划词、输入查词与截图识图历史（自动去重，上限 300 条，★ 星标生词永不淘汰）；
+- 支持结果浮窗内嵌历史抽屉随时回看、设置页搜索/收藏/豆包朗读，以及一键导出 **Anki TSV** 或 **Markdown** 笔记。
+
+### 5. 不抢焦点的极简交互 & 全格式剪贴板保护
+- **Windows**：低级鼠标钩子（`WH_MOUSE_LL`）+ **UI Automation 零剪贴板优先取词**；回退 `Ctrl+C` 时通过 Win32 原生多格式快照完整保留剪贴板中的**图片（DIB/PNG）、资源管理器复制的文件（CF_HDROP）、HTML 与 RTF**（超过 32 MB 超大剪贴板内容自动跳过防误伤）；工具栏启用 `WS_EX_NOACTIVATE`，弹出不打断输入、不清除选区高亮；
+- **macOS**：原生 `CGEventTap` + `AXUIElement` 辅助功能取词（自动识别自窗口点击、黑名单应用与可编辑区）；
+- **产品化打磨**：支持可视化**应用屏蔽黑名单**、**真实组合键录制器**、**系统深浅色实时跟随**、**编辑区一键原位替换**、**脱敏诊断报告一键复制**与**一键检查更新**。
+
+---
+
+## 🏗️ 系统工程架构
 
 ```text
-任意桌面应用划词（鼠标拖拽 / 双击 / 快捷键 Alt+D）
-   │
-   ▼  Rust 原生全局取词（Win: WH_MOUSE_LL + UIA/剪贴板保护 | macOS: CGEventTap + AXUIElement）
-悬浮工具栏（非抢焦点，不打断原窗口）
-   │  点击：翻译 / 解释 / 总结 / 润色 / 复制
-   ▼
-AI 流式通道（Rust 异步调度）
-   ├── 通道 1（默认优先）：豆包纯 HTTP SSE 直连（0 后台浏览器，极低内存）
-   ├── 通道 2（按需兜底）：遇风控时临时拉起隐藏 WebView 走官方签名，闲置 90s 自动销毁
-   └── 通道 3（可选备选）：自定义 OpenAI 兼容接口（火山方舟 / DeepSeek / OpenAI / Ollama）
-   │
-   ▼
-流式 Markdown 结果浮窗（自动中英互译 · 单词词典卡片 · 追问 · 原位替换 · Esc 关闭）
+┌──────────────────────────────────────────────────────────────────────────┐
+│  任意桌面应用：划词 (UIA/AX)  │  独立输入 (Alt+Q)  │  4K 截图 (Alt+S)     │
+└──────────────┬─────────────────────────┬──────────────────────┬──────────┘
+               ▼                         ▼                      ▼
+┌────────────────────────────┐  ┌────────────────────┐  ┌──────────────────┐
+│ 非抢焦点悬浮条 (Toolbar)    │  │ 复用浮窗快速输入     │  │ 零压缩 BMP 叠加层 │
+│ 翻译/解释/总结/搜索/润色/读  │  │ (0 额外 WebView)   │  │ (裁切即 destroy) │
+└──────────────┬─────────────┘  └────────┬───────────┘  └────────┬─────────┘
+               └─────────────────────────┼───────────────────────┘
+                                         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                       Rust 异步 AI & 媒体调度中枢                         │
+├──────────────────────────────────────────────────────────────────────────┤
+│ • 通道 1（默认优先）：豆包 api5-normal-lq 纯 HTTP 零缓冲流式 + 64 条热词缓存 │
+│ • 通道 2（原生语音）：ws-samantha.doubao.com 神经 TTS + 32 条音频缓存      │
+│ • 通道 3（原生识图）：纯 HTTP 两步上传 + 同图 URI 复用多模态流式            │
+│ • 通道 4（按需兜底）：风控时临时签名 WebView（闲置 90s 自动 destroy）       │
+│ • 通道 5（开放兼容）：OpenAI 兼容 API（火山方舟 / DeepSeek / Ollama）       │
+└────────────────────────────────────────┬─────────────────────────────────┘
+                                         ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│  流式 Markdown 结果窗 · 词典卡片 · 神经朗读 · 多轮追问 · 原位替换 · 生词本  │
+└──────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 安装与使用
+## 📂 仓库目录结构
 
-### 下载安装包
-前往 [GitHub Releases](https://github.com/wmuj/PickBar/releases) 下载对应平台包：
-- **Windows**：`PickBar_*_x64-setup.exe` 或 `.msi`（依赖 Windows 10/11 自带的 Edge WebView2）
-- **macOS**：`PickBar_*_aarch64.dmg`（Apple Silicon）或 `PickBar_*_x64.dmg`（Intel）
-  > macOS 首次使用请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 **PickBar**。
-
-### 首次上手（30 秒）
-1. 启动 PickBar，应用静默驻留系统托盘（首次未配置会自动弹出设置页）。
-2. 点击 **「扫码登录豆包」**，用手机豆包 App 扫码；登录成功后登录窗会**自动销毁**。
-3. 切到浏览器、Word、PDF、IDE 或记事本中划选任意文字，点击悬浮工具栏即可体验流式翻译/解释/总结/润色。
-4. 如偏好官方 API，也可在设置页一键切换至「自定义 OpenAI 兼容 API」并填入火山方舟 / DeepSeek Key。
+```text
+PickBar/
+├── README.md                        # 项目文档
+├── LICENSE                          # MIT 开源许可证
+├── .github/workflows/
+│   ├── ci.yml                       # Windows + macOS 双端自动构建与单测
+│   └── release.yml                  # 打 Tag 自动发布 Win (.exe/.msi) & macOS (.dmg)
+├── src/                             # React + TypeScript 极简前端 (~65 kB gzip)
+│   ├── components/
+│   │   └── ShortcutRecorder.tsx     # 真实组合键录制器
+│   ├── lib/
+│   │   ├── markdown.tsx             # 轻量流式 Markdown 渲染器
+│   │   └── speech.ts                # 豆包云端 AAC 播放 + 离线系统语音回退
+│   └── views/
+│       ├── ToolbarView.tsx          # 非抢焦点悬浮划词栏
+│       ├── ResultView.tsx           # 流式结果窗 / 独立查词 / 识图预览 / 历史抽屉
+│       ├── CaptureView.tsx          # 全屏零闪屏框选截图层
+│       └── SettingsView.tsx         # 懒创建设置页（页内扫码 / 黑名单 / 生词本 / 诊断）
+└── src-tauri/src/                   # Rust 原生核心引擎
+    ├── lib.rs                       # Tauri 命令、pickbarcap 协议、快捷键与托盘调度
+    ├── doubao.rs                    # 豆包零缓冲流式、页内扫码、两步上传多模态识图
+    ├── tts.rs                       # 豆包 WebSocket 原生神经语音引擎 + 缓存
+    ├── screenshot.rs                # 4K 零压缩 BMP 截屏与小区域快速 PNG 裁切
+    ├── history.rs                   # 本地查词历史、星标生词本与 Anki TSV / MD 导出
+    ├── diag.rs                      # 脱敏排障报告与 SemVer 更新检查
+    ├── prompts.rs                   # 离线语种检测、词典卡片与原生能力 Prompt
+    ├── windows.rs                   # 多屏 HiDPI 定位、深色同步与设置窗懒销毁
+    └── selection/
+        ├── windows.rs               # Win32 WH_MOUSE_LL + UIA + 全格式剪贴板快照
+        └── macos.rs                 # macOS CGEventTap + AXUIElement + 自窗口识别
+```
 
 ---
 
-## 本地开发与构建
+## 🚀 快速上手
 
-前置环境：Node.js 20+、`pnpm`、Rust 1.80+（Windows 需 MSVC Build Tools；macOS 需 Xcode Command Line Tools）。
+### 1. 下载安装包（推荐）
+前往 **[GitHub Releases](https://github.com/wmuj/PickBar/releases)** 下载对应平台预编译包：
+- **Windows**：`PickBar_*_x64-setup.exe`（仅 ~2.35 MB，直接复用 Windows 10/11 自带 WebView2）
+- **macOS**：`PickBar_*_aarch64.dmg`（Apple Silicon）或 `PickBar_*_x64.dmg`（Intel）
+  > macOS 首次使用请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 **PickBar**；使用截图识图时请同时授权「录屏」权限。
+
+### 2. 30 秒开箱使用
+1. 启动 PickBar，静默驻留系统托盘（首次运行自动弹出设置页）。
+2. 点击 **「扫码登录豆包」**，用手机豆包 / 飞书 App 直接在设置页内扫码；登录成功后临时登录页**立即销毁释放内存**。
+3. 切到浏览器、PDF、Word、IDE 或任意应用，拖拽或双击选中文字即可体验逐字秒出翻译、云端真人发音、联网搜索与原位替换。
+4. 随时按 **`Alt+S`** 截图识图翻译 / OCR，或按 **`Alt+Q`** 弹出独立查词框。
+5. 如偏好自有 API，可在设置页一键切换至「自定义 OpenAI 兼容 API」并填入火山方舟 / DeepSeek / Ollama 地址。
+
+### 3. 本地开发与从源码构建
+前置环境：Node.js 22+、`pnpm 11`、Rust 1.89+（Windows 需 MSVC Build Tools；macOS 需 Xcode Command Line Tools）。
 
 ```bash
+git clone https://github.com/wmuj/PickBar.git
+cd PickBar
+
 # 1. 安装前端依赖
 pnpm install
 
 # 2. 开发模式运行（热更新）
 pnpm tauri dev
 
-# 3. 运行测试与检查
+# 3. 运行类型检查与 Rust 单元测试（10/10）
 pnpm build
-cd src-tauri && cargo test
+cd src-tauri && cargo test --no-fail-fast
 
-# 4. 生产打包（生成极简安装包，位于 src-tauri/target/release/bundle/）
-pnpm tauri build
+# 4. 生产打包（产物位于 src-tauri/target/release/bundle/）
+cd .. && pnpm tauri build
 ```
 
 ---
 
-## 开源协议与免责声明
+## ⌨️ 默认快捷键一览
 
-- 本项目以 **[MIT License](./LICENSE)** 开源。
-- 本项目为非官方开源学习与效率工具，与字节跳动、豆包无任何隶属、授权或合作关系。
-- 豆包网页会话通道仅在用户本机登录并使用用户**本人账号**，不经由任何第三方中转服务器，不收集任何划词文本或凭据；请勿将网页逆向通道用于高并发爬取或商业滥用，商业或高稳定生产环境请切换至火山方舟官方 API。
+所有快捷键均支持在设置页中点击**直接按下组合键录制**自定义：
+
+| 快捷键 | 功能说明 |
+| :---: | :--- |
+| **划词自动弹出** | 在任意非黑名单应用中拖拽或双击文字自动浮现极简工具栏 |
+| `Alt + D` | 手动触发当前选区取词（适用于部分不支持鼠标自动取词的特殊软件） |
+| `Alt + S` | 4K 瞬冻全屏框选截图 → 豆包原生「识图翻译 / 提取文字 OCR / 解释内容」 |
+| `Alt + Q` | 独立输入查词 / 翻译浮窗（无需划词，按 `Enter` 立即流式输出） |
+| `Esc` | 立即关闭悬浮栏、结果窗或取消当前截图框选 |
+
+---
+
+## ❓ 常见问题 (FAQ)
+
+### Q1：划词会不会把我剪贴板里刚复制的图片或文件弄丢？
+不会。Windows 端优先使用零剪贴板的 **UI Automation** 读取选区；在 Chrome / PDF / Electron 等必须回退 `Ctrl+C` 的应用中，PickBar 会通过 Win32 原生 API 对剪贴板中的**文本、DIB/PNG 图片、资源管理器文件列表、HTML 与 RTF** 做完整快照并在毫秒内还原（遇到 >32 MB 超大图像时直接安全跳过）。
+
+### Q2：关掉设置窗口后程序退出了吗？常驻占多少内存？
+点击设置页右上角 `×` 会**真正销毁设置页 WebView2 进程释放内存**，但 PickBar 会继续静默驻留系统托盘（主进程私有内存约 **`8.2 MB`**）。如需彻底退出，点击设置页顶栏「退出」或右键托盘图标选择「退出轻划 PickBar」即可干净卸载全局钩子并退出，绝无残留进程。
+
+### Q3：为什么我的部分软件（游戏 / Photoshop / 远程桌面）里不希望弹出划词条？
+在设置页的 **「应用屏蔽黑名单」** 中直接点击常用预设或输入进程名（如 `Photoshop.exe`、`mstsc.exe`、`WeChat.exe`）即可屏蔽。
+
+---
+
+## 🤝 鸣谢与社区认可
+
+本项目由 **[LINUX DO 社区](https://linux.do/)** 提供交流与开源推广支持，认可并践行「真诚、友善、团结、专业」的开源极客精神！
+
+---
+
+## ⚖️ 免责声明 (Disclaimer)
+
+1. **开源协议**：本项目以 **[MIT License](./LICENSE)** 开源。
+2. **非官方说明**：本项目为非官方开源效率工具与技术学习项目，与字节跳动、豆包、飞书无任何隶属、授权或商业合作关系。
+3. **本地隐私与合规**：豆包网页会话通道仅在用户本机登录并使用用户**本人账号**，不经由任何第三方中转服务器，不上传或收集任何划词文本、凭据或历史记录；请勿用于高并发自动化爬取或商业滥用，高稳定商业生产场景请切换至火山方舟官方 API。
+
+---
+
+<div align="center">
+  <b>如果 轻划 · PickBar 帮你省下了几百 MB 后台内存、提升了日常阅读与查词效率，欢迎点一个 ⭐ Star 支持一下！</b>
+</div>
+
+---
+
+## ⭐ Star History
+
+<div align="center">
+  <a href="https://www.star-history.com/#wmuj/PickBar&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=wmuj/PickBar&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=wmuj/PickBar&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=wmuj/PickBar&type=Date" />
+    </picture>
+  </a>
+</div>
