@@ -12,9 +12,10 @@
 
 <br/>
 
-**⚡️ 安装包仅 2.35 MB · 私有内存 8.23 MB · 页内扫码即销毁（0 后台浏览器常驻）· 零缓冲流式 + 豆包原生神经语音 + 4K 瞬冻截图识图 ⚡️**
+**⚡️ Windows 安装包仅 2.27 MB · macOS DMG 仅 3.44 MB · 私有内存 8.73 MB · 页内扫码即销毁（0 后台浏览器）· 豆包原生神经语音 + 4K 截图识图 ⚡️**
 
 [💡 项目初衷](#-项目初衷) •
+[📸 界面与性能实测](#-界面展示与性能实测) •
 [🥊 方案对比](#-方案对比为什么做-pickbar) •
 [🧠 核心特性](#-核心特性与工程亮点) •
 [🏗️ 系统架构](#-系统工程架构) •
@@ -42,12 +43,39 @@
 
 ---
 
+## 📸 界面展示与性能实测
+
+### ⚡ 实测体积与性能基准（GitHub Release `v0.2.0` & Windows 11 实机采样）
+
+<div align="center">
+  <img src="assets/benchmark_perf.png" width="960" alt="PickBar v0.2.0 实测体积与性能基准对比图"/>
+  <br/>
+  <sub>GitHub Actions 三端云端实测：Windows NSIS <code>2.27 MB</code> · macOS Apple Silicon <code>3.44 MB</code> · Intel <code>3.62 MB</code> · 托盘常驻私有内存 <code>8.73 MB</code></sub>
+</div>
+
+<br/>
+
+### 🖥️ 核心场景实机界面
+
+<div align="center">
+  <p><b>① 全局不抢焦点划词栏 & 零缓冲流式词典卡片 + 豆包原生英音朗读</b></p>
+  <img src="assets/demo_selection_translate.png" width="960" alt="PickBar 悬浮划词栏与流式词典卡片"/>
+  <br/><br/>
+  <p><b>② <code>Alt+S</code> 4K 零压缩 BMP 瞬冻框选截图 & 豆包原生多模态识图翻译 / OCR</b></p>
+  <img src="assets/demo_capture_ocr.png" width="960" alt="PickBar 4K 截图识图与 OCR"/>
+  <br/><br/>
+  <p><b>③ 懒销毁设置页（页内扫码 / 8 音色 / 组合键录制 / 黑名单）& 本地生词本（Anki TSV 导出）</b></p>
+  <img src="assets/demo_settings_vocab.png" width="960" alt="PickBar 偏好设置与本地历史生词本"/>
+</div>
+
+---
+
 ## 🥊 方案对比：为什么做 PickBar？
 
 | 维度 | 官方重型 AI 客户端 | Electron / Playwright 开源同类 | 传统多源翻译工具 | 🌟 轻划 · PickBar (`v0.2.0`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **安装包体积** | 150 ~ 400 MB | 120 ~ 300 MB | 10 ~ 35 MB | **⚡ 仅 `2.35 MB`**（独立 exe `7.40 MB`） |
-| **静默常驻内存** | 300 MB ~ 1.2 GB | 250 ~ 800 MB | 30 ~ 120 MB | **⚡ Rust 主进程仅 `8.23 MB`**，设置窗关闭即销毁 |
+| **安装包体积** | 150 ~ 400 MB | 120 ~ 300 MB | 10 ~ 35 MB | **⚡ Win `2.27 MB` / macOS `3.44 MB`**（独立 exe `7.40 MB`） |
+| **静默常驻内存** | 300 MB ~ 1.2 GB | 250 ~ 800 MB | 30 ~ 120 MB | **⚡ Rust 主进程仅 `8.73 MB`**，设置窗关闭即销毁 |
 | **免 API Key AI 能力** | ✅ 完整能力（但主程序重） | ⚠️ 常驻隐藏浏览器吃内存 | ❌ 大多需自备付费 API Key | **🎯 页内直扫豆包 → 扫码即销毁（0 后台浏览器）** |
 | **流式响应速度** | 偶发缓冲 | 易被代理缓冲整段憋出 | 视 API 供应商而定 | **⚡ 直连零缓冲网关**（20–50ms 逐字流式 + 64 条热词 0ms 缓存） |
 | **语音朗读音质** | 云端神经语音 | 多为机械系统语音 | 需额外部署 / 付费 TTS | **🔊 直连豆包原生 WS 神经语音**（8 音色 + 英音自动切换 + 32 条缓存） |
