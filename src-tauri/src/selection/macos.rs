@@ -1,5 +1,6 @@
 use crate::selection::{normalize_selected_text, SelectionControl, SelectionPayload, SelectionSignal};
 use std::ffi::{c_char, c_void, CStr};
+use std::io::Write;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -47,6 +48,13 @@ const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_SCROLL_WHEEL: u32 = 22;
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+/// CGEventField::kCGKeyboardEventKeycode
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+/// kVK_Escape
+const K_VK_ESCAPE: i64 = 0x35;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
@@ -78,6 +86,7 @@ extern "C" {
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventCreate(source: *const c_void) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
@@ -126,10 +135,13 @@ extern "C" {
 enum MacHookAction {
     SelectionCandidate { x: i32, y: i32 },
     OutsideClick,
+    /// Escape key pressed while the OCR overlay may be active.
+    Escape,
 }
 
 struct TapContext {
     tx: mpsc::Sender<MacHookAction>,
+    tap: CFMachPortRef,
     down_pos: Option<(f64, f64)>,
     down_time: Option<Instant>,
     down_in_self: bool,
@@ -139,6 +151,33 @@ struct TapContext {
 
 pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Append a sanitized lifecycle event to a local debug log. Never records the
+/// selected text itself, only which stage of the selection pipeline was reached.
+///
+/// Opt-in: the selection event tap sees every mouse-up, so logging by default
+/// would add a filesystem write to the normal input path. Set
+/// `PICKBAR_DEBUG_SELECTION=1` when troubleshooting permissions or selection.
+pub(crate) fn debug_log(msg: &str) {
+    if std::env::var_os("PICKBAR_DEBUG_SELECTION").is_none() {
+        return;
+    }
+    let Ok(home) = std::env::var("HOME") else { return };
+    let path = std::path::Path::new(&home)
+        .join("Library/Application Support/com.pickbar.desktop/selection-debug.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 200_000 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {}", ts, msg);
+    }
 }
 
 fn make_cf_string(cstr_with_nul: &[u8]) -> CFStringRef {
@@ -234,6 +273,20 @@ extern "C" fn event_tap_callback(
         return event;
     }
     let ctx = unsafe { &mut *(user_info as *mut TapContext) };
+
+    // macOS silently disables a HID event tap when its callback takes too long
+    // (or on user-input events). Without re-enabling it the selection listener
+    // dies permanently after the first slowdown while still reporting "OK".
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        debug_log("event tap disabled -> re-enable");
+        if !ctx.tap.is_null() {
+            unsafe { CGEventTapEnable(ctx.tap, true) };
+        }
+        return event;
+    }
+
     let loc = unsafe { CGEventGetLocation(event) };
 
     match event_type {
@@ -252,34 +305,51 @@ extern "C" fn event_tap_callback(
             let down_time = ctx.down_time.take();
             ctx.down_in_self = false;
 
-            if !was_in_self && !is_point_in_own_process(loc.x, loc.y) {
-                let now = Instant::now();
-                let held_ms = down_time
-                    .map(|t| now.duration_since(t).as_millis() as u64)
-                    .unwrap_or(0);
-                let is_drag = down
-                    .map(|(dx, dy)| (loc.x - dx).hypot(loc.y - dy) >= 12.0 && held_ms >= 65)
-                    .unwrap_or(false);
-                let is_dbl = match (ctx.last_up_pos, ctx.last_up_time) {
-                    (Some((px, py)), Some(pt)) => {
-                        now.duration_since(pt).as_millis() <= 420
-                            && (loc.x - px).hypot(loc.y - py) <= 6.0
-                    }
-                    _ => false,
-                };
-                ctx.last_up_pos = Some((loc.x, loc.y));
-                ctx.last_up_time = Some(now);
-                if is_drag || is_dbl {
-                    let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
-                        x: loc.x.round() as i32,
-                        y: loc.y.round() as i32,
-                    });
+            let now = Instant::now();
+            let held_ms = down_time
+                .map(|t| now.duration_since(t).as_millis() as u64)
+                .unwrap_or(0);
+            let is_drag = down
+                .map(|(dx, dy)| (loc.x - dx).hypot(loc.y - dy) >= 12.0 && held_ms >= 65)
+                .unwrap_or(false);
+            let is_dbl = match (ctx.last_up_pos, ctx.last_up_time) {
+                (Some((px, py)), Some(pt)) => {
+                    now.duration_since(pt).as_millis() <= 420
+                        && (loc.x - px).hypot(loc.y - py) <= 6.0
                 }
+                _ => false,
+            };
+            ctx.last_up_pos = Some((loc.x, loc.y));
+            ctx.last_up_time = Some(now);
+            debug_log(&format!(
+                "mouse up was_in_self={} drag={} dbl={} at=({}, {})",
+                was_in_self,
+                is_drag,
+                is_dbl,
+                loc.x.round() as i32,
+                loc.y.round() as i32
+            ));
+            if !was_in_self && (is_drag || is_dbl) {
+                debug_log("mouse candidate -> worker");
+                let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
+                    x: loc.x.round() as i32,
+                    y: loc.y.round() as i32,
+                });
             }
         }
         K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_SCROLL_WHEEL => {
             if !is_point_in_own_process(loc.x, loc.y) {
                 let _ = ctx.tx.send(MacHookAction::OutsideClick);
+            }
+        }
+        // Carbon's RegisterEventHotKey does not reliably deliver modifier-less
+        // hotkeys (Escape) through the global-shortcut plugin. We already have a
+        // listen-only HID event tap, so detect Escape here and let the app cancel
+        // the capture overlay. No-op when nothing is being captured.
+        K_CG_EVENT_KEY_DOWN => {
+            let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+            if keycode == K_VK_ESCAPE {
+                let _ = ctx.tx.send(MacHookAction::Escape);
             }
         }
         _ => {}
@@ -293,6 +363,11 @@ pub fn start_listener(
     on_signal: Arc<dyn Fn(SelectionSignal) + Send + Sync + 'static>,
 ) {
     let (tx, rx) = mpsc::channel::<MacHookAction>();
+    debug_log(&format!(
+        "start_listener trusted={} enabled={}",
+        is_accessibility_trusted(),
+        control.enabled.load(Ordering::SeqCst)
+    ));
 
     // Thread 1: CGEventTap loop (cleanly stopped via stop_listener -> CFRunLoopStop)
     thread::Builder::new()
@@ -300,6 +375,7 @@ pub fn start_listener(
         .spawn(move || unsafe {
             let ctx = Box::into_raw(Box::new(TapContext {
                 tx,
+                tap: ptr::null(),
                 down_pos: None,
                 down_time: None,
                 down_in_self: false,
@@ -309,7 +385,8 @@ pub fn start_listener(
             let mask: CGEventMask = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
                 | (1u64 << K_CG_EVENT_LEFT_MOUSE_UP)
                 | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN)
-                | (1u64 << K_CG_EVENT_SCROLL_WHEEL);
+                | (1u64 << K_CG_EVENT_SCROLL_WHEEL)
+                | (1u64 << K_CG_EVENT_KEY_DOWN);
 
             let tap = CGEventTapCreate(
                 K_CG_HID_EVENT_TAP,
@@ -320,9 +397,12 @@ pub fn start_listener(
                 ctx as *mut c_void,
             );
             if tap.is_null() {
+                debug_log("CGEventTapCreate FAILED (null) - check Accessibility/Input Monitoring");
                 drop(Box::from_raw(ctx));
                 return;
             }
+            (*ctx).tap = tap;
+            debug_log("CGEventTapCreate OK");
             let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
             if !source.is_null() {
                 let rl = CFRunLoopGetCurrent();
@@ -347,17 +427,30 @@ pub fn start_listener(
                     MacHookAction::OutsideClick => {
                         on_signal(SelectionSignal::OutsideClick);
                     }
+                    MacHookAction::Escape => {
+                        debug_log("escape key -> cancel capture signal");
+                        on_signal(SelectionSignal::Escape);
+                    }
                     MacHookAction::SelectionCandidate { x, y } => {
                         if !control.enabled.load(Ordering::SeqCst) {
+                            debug_log("candidate skipped: selection disabled");
                             continue;
                         }
                         thread::sleep(Duration::from_millis(55));
                         let app_name = read_focused_app_name().unwrap_or_default();
                         if is_app_excluded(&app_name, &control.excluded_apps.lock().unwrap()) {
+                            debug_log(&format!("candidate skipped: excluded app `{}`", app_name));
                             continue;
                         }
-                        if let Some((text, editable)) = read_selected_text_macos() {
+                        let selected = read_selected_text_macos();
+                        debug_log(&format!(
+                            "read_selected_text {} app=`{}`",
+                            if selected.is_some() { "OK" } else { "EMPTY" },
+                            app_name
+                        ));
+                        if let Some((text, editable)) = selected {
                             if let Some(clean) = normalize_selected_text(&text) {
+                                debug_log("emit Selected signal");
                                 on_signal(SelectionSignal::Selected(SelectionPayload {
                                     text: clean,
                                     x,

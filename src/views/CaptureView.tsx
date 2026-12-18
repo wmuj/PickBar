@@ -25,6 +25,32 @@ export function CaptureView() {
     void invoke('show_capture_window')
   }
 
+  // On macOS the overlay window sits on screen fully transparent until this
+  // fires. Wait until the screenshot is decoded AND composited into a real
+  // frame before revealing it: revealing any earlier shows an empty window,
+  // which is the full-screen "flash" when entering the OCR overlay. Other
+  // platforms show a hidden window on reveal (rAF is throttled while hidden),
+  // so they keep the original immediate reveal.
+  const revealAfterPaint = (img: HTMLImageElement) => {
+    if (!/Mac/i.test(navigator.userAgent)) {
+      revealWindowOnce()
+      return
+    }
+    const afterPaint = () => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          // One more beat so the compositor presents the frame with the image.
+          setTimeout(revealWindowOnce, 32)
+        })
+      })
+    }
+    if (typeof img.decode === 'function') {
+      img.decode().then(afterPaint, afterPaint)
+    } else {
+      afterPaint()
+    }
+  }
+
   useEffect(() => {
     document.body.className = 'view-capture'
     invoke<ScreenCaptureSession | null>('get_capture_session').then((sess) => {
@@ -35,8 +61,11 @@ export function CaptureView() {
       setSession(sess)
     })
 
-    // Safety net: ensure overlay becomes visible even if img load fires early
-    const fallbackTimer = setTimeout(revealWindowOnce, 220)
+    // Safety net: ensure overlay becomes visible even if img load never fires
+    const fallbackTimer = setTimeout(
+      revealWindowOnce,
+      /Mac/i.test(navigator.userAgent) ? 1500 : 220
+    )
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -161,7 +190,7 @@ export function CaptureView() {
           alt=""
           className="capture-bg"
           draggable={false}
-          onLoad={revealWindowOnce}
+          onLoad={(e) => revealAfterPaint(e.currentTarget)}
         />
       )}
 

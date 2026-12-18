@@ -706,7 +706,8 @@ export function SettingsView() {
                 <div className="field-desc">全局瞬冻屏幕框选图片文字，直连豆包多模态翻译与 OCR 提取</div>
               </div>
               <ShortcutRecorder
-                value={config.captureShortcut || 'Alt+S'}
+                value={config.captureShortcut}
+                placeholder="点击录制（默认 Alt+S）"
                 onChange={(val) => void patchConfig({ ...config, captureShortcut: val })}
               />
             </div>
@@ -717,7 +718,8 @@ export function SettingsView() {
                 <div className="field-desc">无需划词，任意界面按下直接打字翻译、查词典或联网搜索</div>
               </div>
               <ShortcutRecorder
-                value={config.inputShortcut || 'Alt+Q'}
+                value={config.inputShortcut}
+                placeholder="点击录制（默认 Alt+Q）"
                 onChange={(val) => void patchConfig({ ...config, inputShortcut: val })}
               />
             </div>

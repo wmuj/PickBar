@@ -6,3 +6,9 @@ src-tauri/target/
 Thumbs.db
 .env
 .env.local
+
+# build artifacts & npm lock (project uses pnpm)
+package-lock.json
+src-tauri/gen/
+src-tauri/target/
+node_modules/

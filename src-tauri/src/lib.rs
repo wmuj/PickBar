@@ -377,6 +377,23 @@ async fn synthesize_speech(state: State<'_, AppState>, text: String) -> Result<S
     synthesize_doubao_tts(&session, &state.doubao.tts_cache, &text, &voice_pref).await
 }
 
+/// macOS shows the menu bar of the *frontmost* application. A borderless
+/// fullscreen capture window would activate PickBar, replacing the current
+/// app's menu bar with PickBar's own while the captured screenshot still
+/// contains the previous menu bar — which reads as a duplicated "second row".
+/// As an accessory app PickBar never owns the menu bar, so the desktop keeps
+/// its original appearance (e.g. the WorkBuddy menu bar) and no masking strip
+/// is needed. Set once at startup: toggling the policy on every OCR invocation
+/// makes macOS re-activate another application and visibly reshuffles windows
+/// on secondary displays.
+#[cfg(target_os = "macos")]
+fn configure_activation_policy(app: &AppHandle) {
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn configure_activation_policy(_app: &AppHandle) {}
+
 #[tauri::command]
 async fn start_screen_capture(
     app: AppHandle,
@@ -403,14 +420,25 @@ fn get_capture_session(state: State<'_, AppState>) -> Option<ScreenCaptureSessio
 
 #[tauri::command]
 fn show_capture_window(app: AppHandle, state: State<'_, AppState>) {
-    let bounds = state
-        .active_capture
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|s| (s.origin_x, s.origin_y, s.width, s.height));
-    if let Some((ox, oy, w, h)) = bounds {
-        windows::position_capture_window(&app, ox, oy, w, h);
+    // macOS: the overlay window is already on screen at alpha 0 (see
+    // windows::position_capture_window); flip it opaque now that the webview
+    // has painted the real screenshot frame.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &state;
+        windows::reveal_capture_window(&app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bounds = state
+            .active_capture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.origin_x, s.origin_y, s.width, s.height, s.scale, s.menu_inset));
+        if let Some((ox, oy, w, h, scale, mi)) = bounds {
+            windows::position_capture_window(&app, ox, oy, w, h, scale, mi);
+        }
     }
 }
 
@@ -789,6 +817,7 @@ fn open_quick_input_window(app: &AppHandle) {
 }
 
 fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
+    crate::selection::debug_log("open_capture_overlay enter");
     windows::hide_toolbar(app);
     windows::hide_result(app);
 
@@ -798,12 +827,26 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     }
 
     // Brief pause so floating toolbar/result windows disappear from the desktop screenshot
-    std::thread::sleep(Duration::from_millis(55));
+    std::thread::sleep(Duration::from_millis(140));
 
     let t0 = std::time::Instant::now();
-    let sess = capture_virtual_screen()?;
+    let sess = capture_virtual_screen().map_err(|e| {
+        crate::selection::debug_log(&format!("capture_virtual_screen FAILED: {}", e));
+        e
+    })?;
+    crate::selection::debug_log(&format!(
+        "capture_virtual_screen OK {}x{} scale={}",
+        sess.width, sess.height, sess.scale
+    ));
     let capture_ms = t0.elapsed().as_millis();
-    let (ox, oy, w, h) = (sess.origin_x, sess.origin_y, sess.width, sess.height);
+    let (ox, oy, w, h, scale, mi) = (
+        sess.origin_x,
+        sess.origin_y,
+        sess.width,
+        sess.height,
+        sess.scale,
+        sess.menu_inset,
+    );
     app.state::<AppState>()
         .diag
         .push(&format!("screen_capture {}x{} in {}ms", w, h, capture_ms));
@@ -822,15 +865,37 @@ fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     .shadow(false)
     .visible(false)
     .build()
-    .map_err(|e| format!("无法打开截图遮罩窗: {}", e))?;
+    .map_err(|e| {
+        let msg = format!("无法打开截图遮罩窗: {}", e);
+        crate::selection::debug_log(&format!("capture window build FAILED: {}", msg));
+        msg
+    })?;
+    crate::selection::debug_log("capture window built");
 
-    // Safety fallback in case CaptureView img onLoad fires before IPC listener is ready
+    // macOS: order the overlay front right away at alpha 0 so WKWebView starts
+    // rendering the screenshot while still invisible. CaptureView calls
+    // show_capture_window once the first real frame is painted; that flips the
+    // window opaque in one step, so no blank/white/black frame is ever shown.
+    #[cfg(target_os = "macos")]
+    windows::position_capture_window(app, ox, oy, w, h, scale, mi);
+
+    // Safety fallback in case the webview never reports a painted frame.
     let app_fb = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(260)).await;
-        if let Some(win) = app_fb.get_webview_window("capture") {
-            if !win.is_visible().unwrap_or(false) {
-                windows::position_capture_window(&app_fb, ox, oy, w, h);
+        #[cfg(target_os = "macos")]
+        {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if app_fb.get_webview_window("capture").is_some() {
+                windows::reveal_capture_window(&app_fb);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            if let Some(win) = app_fb.get_webview_window("capture") {
+                if !win.is_visible().unwrap_or(false) {
+                    windows::position_capture_window(&app_fb, ox, oy, w, h, scale, mi);
+                }
             }
         }
     });
@@ -846,8 +911,12 @@ fn present_toolbar_for_selection(app: &AppHandle, payload: SelectionPayload) {
     windows::apply_theme_to_all_windows(app, &cfg.theme);
 
     let visible_count = cfg.enabled_actions.len().max(1);
-    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 520.0);
-    let height = 46.0;
+    // Measured on macOS: 6 buttons render a pill ~424pt wide and ~40pt tall.
+    // With the shell's 8px padding that's a 440x56 window. Size per button so
+    // other action counts stay correct, with headroom so neither the rounded
+    // edges nor the first/last button get clipped by overflow:hidden.
+    let width = (visible_count as f64 * 66.0 + 44.0).clamp(180.0, 560.0);
+    let height = 56.0;
 
     let _ = app.emit("toolbar:selection", &payload);
     windows::position_near_cursor(app, "toolbar", payload.x, payload.y, width, height, true, false);
@@ -904,9 +973,12 @@ fn register_capture_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(
     let app_handle = app.clone();
     gs.on_shortcut(trimmed, move |_app, _shortcut, event| {
         if event.state() == ShortcutState::Pressed {
+            crate::selection::debug_log("capture shortcut pressed");
             let h = app_handle.clone();
             std::thread::spawn(move || {
-                let _ = open_capture_overlay(&h);
+                if let Err(e) = open_capture_overlay(&h) {
+                    crate::selection::debug_log(&format!("open_capture_overlay FAILED: {}", e));
+                }
             });
         }
     })
@@ -929,6 +1001,39 @@ fn register_input_shortcut(app: &AppHandle, old: &str, next: &str) -> Result<(),
         }
     })
     .map_err(|e| format!("注册独立查词快捷键 {} 失败: {}", trimmed, e))
+}
+
+/// Global Escape handler: cancels an active screenshot overlay regardless of
+/// whether the borderless/skip-taskbar capture window has keyboard focus (on
+/// macOS its keydown listener may not receive keys when the global hotkey fired
+/// while another app had focus). No-op when no capture session is active.
+fn register_escape_cancel(app: &AppHandle) {
+    let gs = app.global_shortcut();
+    let result = gs.on_shortcut("Escape", move |app, _shortcut, event| {
+        if event.state() != ShortcutState::Pressed {
+            return;
+        }
+        crate::selection::debug_log("escape shortcut pressed");
+        let has_capture = app
+            .state::<AppState>()
+            .active_capture
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if has_capture {
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                *app_handle.state::<AppState>().active_capture.lock().unwrap() = None;
+                if let Some(w) = app_handle.get_webview_window("capture") {
+                    let _ = w.destroy();
+                }
+            });
+        }
+    });
+    match result {
+        Ok(_) => crate::selection::debug_log("escape shortcut registered"),
+        Err(e) => crate::selection::debug_log(&format!("escape shortcut register FAILED: {}", e)),
+    }
 }
 
 fn setup_tray(app: &AppHandle, initial_enabled: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -1079,6 +1184,7 @@ pub fn run() {
         ))
         .setup(|app| {
             let handle = app.handle().clone();
+            configure_activation_policy(&handle);
             let cfg = load_config(&handle);
             let session = load_doubao_session(&handle);
             let is_logged_in = session.is_logged_in();
@@ -1116,6 +1222,7 @@ pub fn run() {
             setup_tray(&handle, cfg.enabled)?;
 
             // Register fallback manual shortcut, screenshot OCR shortcut & standalone quick input shortcut
+            register_escape_cancel(&handle);
             let _ = register_manual_shortcut(&handle, "", &cfg.shortcut);
             if cfg.capture_shortcut.trim() != cfg.shortcut.trim() {
                 let _ = register_capture_shortcut(&handle, "", &cfg.capture_shortcut);
@@ -1166,6 +1273,19 @@ pub fn run() {
             start_listener(
                 selection_ctrl,
                 Arc::new(move |signal| {
+                    // Escape must bypass the "capture overlay active" guard below,
+                    // otherwise the signal that cancels the overlay is dropped by
+                    // the overlay itself.
+                    if matches!(signal, SelectionSignal::Escape) {
+                        let app_esc = app_for_sel.clone();
+                        let _ = app_for_sel.run_on_main_thread(move || {
+                            *app_esc.state::<AppState>().active_capture.lock().unwrap() = None;
+                            if let Some(w) = app_esc.get_webview_window("capture") {
+                                let _ = w.destroy();
+                            }
+                        });
+                        return;
+                    }
                     if app_for_sel
                         .state::<AppState>()
                         .active_capture
@@ -1173,10 +1293,12 @@ pub fn run() {
                         .unwrap()
                         .is_some()
                     {
+                        crate::selection::debug_log("signal dropped: capture overlay active");
                         return;
                     }
                     match signal {
                         SelectionSignal::Selected(payload) => {
+                            crate::selection::debug_log("show toolbar for selection");
                             present_toolbar_for_selection(&app_for_sel, payload);
                         }
                         SelectionSignal::OutsideClick => {
@@ -1187,6 +1309,7 @@ pub fn run() {
                                 st.doubao.cancel_current_stream();
                             }
                         }
+                        SelectionSignal::Escape => {}
                     }
                 }),
             );

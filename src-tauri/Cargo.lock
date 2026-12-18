@@ -2785,8 +2785,11 @@ version = "0.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "core-foundation",
+ "core-graphics",
  "futures-util",
  "log",
+ "objc2",
  "once_cell",
  "png 0.17.16",
  "reqwest 0.12.28",
