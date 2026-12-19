@@ -64,6 +64,25 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
+}
+
+/// AXValueType::kAXValueTypeCGRect
+const K_AX_VALUE_CGRECT_TYPE: u32 = 3;
+/// AXValueType::kAXValueTypeCFRange
+const K_AX_VALUE_CFRANGE_TYPE: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CFRange {
+    location: isize,
+    length: isize,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -124,7 +143,12 @@ extern "C" {
 }
 
 enum MacHookAction {
-    SelectionCandidate { x: i32, y: i32 },
+    SelectionCandidate {
+        x: i32,
+        y: i32,
+        down_x: i32,
+        down_y: i32,
+    },
     OutsideClick,
 }
 
@@ -270,9 +294,14 @@ extern "C" fn event_tap_callback(
                 ctx.last_up_pos = Some((loc.x, loc.y));
                 ctx.last_up_time = Some(now);
                 if is_drag || is_dbl {
+                    let (down_x, down_y) = down
+                        .map(|(dx, dy)| (dx.round() as i32, dy.round() as i32))
+                        .unwrap_or((loc.x.round() as i32, loc.y.round() as i32));
                     let _ = ctx.tx.send(MacHookAction::SelectionCandidate {
                         x: loc.x.round() as i32,
                         y: loc.y.round() as i32,
+                        down_x,
+                        down_y,
                     });
                 }
             }
@@ -347,7 +376,12 @@ pub fn start_listener(
                     MacHookAction::OutsideClick => {
                         on_signal(SelectionSignal::OutsideClick);
                     }
-                    MacHookAction::SelectionCandidate { x, y } => {
+                    MacHookAction::SelectionCandidate {
+                        x,
+                        y,
+                        down_x,
+                        down_y,
+                    } => {
                         if !control.enabled.load(Ordering::SeqCst) {
                             continue;
                         }
@@ -356,7 +390,9 @@ pub fn start_listener(
                         if is_app_excluded(&app_name, &control.excluded_apps.lock().unwrap()) {
                             continue;
                         }
-                        if let Some((text, editable)) = read_selected_text_macos() {
+                        if let Some((text, editable)) =
+                            read_selected_text_macos((down_x, down_y), (x, y))
+                        {
                             if let Some(clean) = normalize_selected_text(&text) {
                                 on_signal(SelectionSignal::Selected(SelectionPayload {
                                     text: clean,
@@ -411,12 +447,14 @@ pub fn capture_selection_now() -> Option<SelectionPayload> {
         }
     };
     let app_name = read_focused_app_name().unwrap_or_default();
-    let (text, editable) = read_selected_text_macos()?;
+    let cx = loc.x.round() as i32;
+    let cy = loc.y.round() as i32;
+    let (text, editable) = read_selected_text_macos((cx, cy), (cx, cy))?;
     let clean = normalize_selected_text(&text)?;
     Some(SelectionPayload {
         text: clean,
-        x: loc.x.round() as i32,
-        y: loc.y.round() as i32,
+        x: cx,
+        y: cy,
         editable,
         app_name,
     })
@@ -480,7 +518,16 @@ fn read_focused_app_name() -> Option<String> {
     }
 }
 
-fn read_via_ax() -> Option<(String, bool)> {
+struct AxSelection {
+    text: String,
+    editable: bool,
+    /// Screen rect (AX top-left coordinates) of the selected range, when the
+    /// app supports AXBoundsForRange. Used to tell a fresh selection from a
+    /// stale one.
+    bounds: Option<CGRect>,
+}
+
+fn read_via_ax() -> Option<AxSelection> {
     unsafe {
         if !AXIsProcessTrusted() {
             return None;
@@ -519,15 +566,130 @@ fn read_via_ax() -> Option<(String, bool)> {
         let mut sel_val: CFTypeRef = ptr::null();
         let err2 = AXUIElementCopyAttributeValue(focused, attr_sel, &mut sel_val);
         CFRelease(attr_sel);
-        CFRelease(focused);
         if err2 != 0 || sel_val.is_null() {
+            CFRelease(focused);
             return None;
         }
-
-        let out = cf_string_to_rust(sel_val);
+        let text = cf_string_to_rust(sel_val);
         CFRelease(sel_val);
-        out.map(|s| (s, editable))
+        let Some(text) = text else {
+            CFRelease(focused);
+            return None;
+        };
+
+        // Best-effort: ask for the screen rect of the selected range. Some
+        // elements don't implement AXSelectedTextRange / AXBoundsForRange;
+        // then bounds stays None and the caller falls back to other checks.
+        let mut bounds: Option<CGRect> = None;
+        let attr_range = make_cf_string(b"AXSelectedTextRange\0");
+        let mut range_val: CFTypeRef = ptr::null();
+        if AXUIElementCopyAttributeValue(focused, attr_range, &mut range_val) == 0
+            && !range_val.is_null()
+        {
+            let mut range = CFRange::default();
+            if AXValueGetValue(
+                range_val,
+                K_AX_VALUE_CFRANGE_TYPE,
+                &mut range as *mut CFRange as *mut c_void,
+            ) {
+                let attr_bounds = make_cf_string(b"AXBoundsForRange\0");
+                let mut bounds_val: CFTypeRef = ptr::null();
+                if AXUIElementCopyParameterizedAttributeValue(
+                    focused,
+                    attr_bounds,
+                    range_val,
+                    &mut bounds_val,
+                ) == 0
+                    && !bounds_val.is_null()
+                {
+                    let mut rect = CGRect::default();
+                    if AXValueGetValue(
+                        bounds_val,
+                        K_AX_VALUE_CGRECT_TYPE,
+                        &mut rect as *mut CGRect as *mut c_void,
+                    ) {
+                        bounds = sanitize_bounds(rect);
+                    }
+                    CFRelease(bounds_val);
+                }
+                CFRelease(attr_bounds);
+            }
+            CFRelease(range_val);
+        }
+        CFRelease(attr_range);
+        CFRelease(focused);
+
+        Some(AxSelection {
+            text,
+            editable,
+            bounds,
+        })
     }
+}
+
+fn sanitize_bounds(rect: CGRect) -> Option<CGRect> {
+    let ok = rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.width.is_finite()
+        && rect.size.height.is_finite()
+        && rect.size.width >= 1.0
+        && rect.size.height >= 1.0
+        && rect.size.width < 20_000.0
+        && rect.size.height < 20_000.0
+        && rect.origin.x.abs() < 20_000.0
+        && rect.origin.y.abs() < 20_000.0;
+    if ok {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+/// Does the AX selection rect plausibly correspond to the drag that just
+/// finished? `down`/`up` are the global cursor positions where the drag
+/// started and ended.
+///
+/// Apps backed by WebKit (WKWebView) or Chromium update their accessibility
+/// tree asynchronously. Right after mouse-up `AXSelectedText` can still report
+/// the *previous* selection, which made PickBar translate the wrong passage.
+/// A fresh AX selection must at least touch one of the drag endpoints and have
+/// a vertical extent compatible with the drag span.
+fn ax_selection_matches_drag(down: (i32, i32), up: (i32, i32), rect: CGRect) -> bool {
+    // A drag normally starts or ends inside the text, so a tight tolerance is
+    // enough. Drags whose both endpoints land in empty margins are treated as
+    // suspicious; the clipboard probe still returns the right text for them.
+    let h_tol = 12.0;
+    let v_tol = 5.0;
+    let inside = |px: f64, py: f64| {
+        px >= rect.origin.x - h_tol
+            && px <= rect.origin.x + rect.size.width + h_tol
+            && py >= rect.origin.y - v_tol
+            && py <= rect.origin.y + rect.size.height + v_tol
+    };
+    let (dx, dy) = (down.0 as f64, down.1 as f64);
+    let (ux, uy) = (up.0 as f64, up.1 as f64);
+    if !inside(dx, dy) && !inside(ux, uy) {
+        return false;
+    }
+    // A single-line drag spans ~0 vertically while the selection is one line
+    // tall; a multi-line drag spans N lines. A much taller rectangle means AX
+    // is still reporting an older, larger selection.
+    let drag_span = (dy - uy).abs();
+    rect.size.height <= drag_span + 56.0
+}
+
+/// Text of the most recent capture, used as a fallback freshness signal for
+/// apps that don't support AXBoundsForRange.
+static LAST_CAPTURED_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn remember_captured_text(text: &str) {
+    if let Ok(mut slot) = LAST_CAPTURED_TEXT.lock() {
+        *slot = Some(text.to_string());
+    }
+}
+
+fn last_captured_text() -> Option<String> {
+    LAST_CAPTURED_TEXT.lock().ok().and_then(|s| s.clone())
 }
 
 fn send_cmd_key(keycode: u16) {
@@ -547,14 +709,54 @@ fn send_cmd_key(keycode: u16) {
     }
 }
 
-fn read_selected_text_macos() -> Option<(String, bool)> {
-    if let Some((ax_text, editable)) = read_via_ax() {
-        if !ax_text.trim().is_empty() {
-            return Some((ax_text, editable));
+fn read_selected_text_macos(anchor_down: (i32, i32), anchor_up: (i32, i32)) -> Option<(String, bool)> {
+    if let Some(sel) = read_via_ax() {
+        if !sel.text.trim().is_empty() {
+            // Decide whether the AX text belongs to the selection that was
+            // just made. It is suspicious when the reported selection bounds
+            // don't match the drag, or when AX repeats the exact text of the
+            // previous capture (which is what a lagging accessibility tree
+            // reports after a new selection was made).
+            let repeated = last_captured_text().as_deref() == Some(sel.text.as_str());
+            let bounds_ok = sel
+                .bounds
+                .map(|rect| ax_selection_matches_drag(anchor_down, anchor_up, rect))
+                .unwrap_or(true);
+            if bounds_ok && !repeated {
+                remember_captured_text(&sel.text);
+                return Some((sel.text, sel.editable));
+            }
+
+            // 1) Ask the app for its live selection via Cmd+C: the app copies
+            //    whatever is selected right now, so this is ground truth.
+            if let Some(live) = read_via_clipboard() {
+                remember_captured_text(&live);
+                return Some((live, sel.editable));
+            }
+            // 2) Copy isn't available here: give the app a moment to publish
+            //    the new selection to its accessibility tree, then re-read.
+            thread::sleep(Duration::from_millis(120));
+            if let Some(recheck) = read_via_ax() {
+                if !recheck.text.trim().is_empty() {
+                    remember_captured_text(&recheck.text);
+                    return Some((recheck.text, recheck.editable));
+                }
+            }
+            // 3) Last resort: keep what AX reported.
+            remember_captured_text(&sel.text);
+            return Some((sel.text, sel.editable));
         }
     }
 
-    // Clipboard-preserving Cmd+C fallback (preserves both text and images!)
+    let copied = read_via_clipboard();
+    if let Some(c) = &copied {
+        remember_captured_text(c);
+    }
+    copied.map(|s| (s, false))
+}
+
+/// Clipboard-preserving Cmd+C fallback (preserves both text and images!)
+fn read_via_clipboard() -> Option<String> {
     let mut clipboard = arboard::Clipboard::new().ok()?;
     let prev_text = clipboard.get_text().ok();
     let prev_img = if prev_text.is_none() {
@@ -584,7 +786,7 @@ fn read_selected_text_macos() -> Option<(String, bool)> {
         let _ = clipboard.clear();
     }
 
-    captured.filter(|s| s != &sentinel).map(|s| (s, false))
+    captured.filter(|s| s != &sentinel)
 }
 
 pub fn paste_replacement(text: &str) -> Result<(), String> {
@@ -618,4 +820,54 @@ pub fn paste_replacement(text: &str) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        }
+    }
+
+    #[test]
+    fn fresh_single_line_selection_matches_drag() {
+        let bounds = rect(100.0, 200.0, 180.0, 22.0);
+        // Drag left-to-right within the line.
+        assert!(ax_selection_matches_drag((105, 211), (275, 211), bounds));
+        // Drag that ends in the right margin past the text.
+        assert!(ax_selection_matches_drag((105, 211), (400, 211), bounds));
+        // Drag that starts in the left margin.
+        assert!(ax_selection_matches_drag((40, 211), (275, 211), bounds));
+    }
+
+    #[test]
+    fn stale_selection_on_adjacent_line_is_rejected() {
+        // AX still reports the previous selection on the line below.
+        let stale = rect(100.0, 228.0, 260.0, 22.0);
+        assert!(!ax_selection_matches_drag((105, 211), (275, 211), stale));
+    }
+
+    #[test]
+    fn stale_multi_line_selection_is_rejected_for_single_line_drag() {
+        // AX still reports a two-line selection below the line being dragged.
+        let stale = rect(100.0, 200.0, 260.0, 60.0);
+        assert!(!ax_selection_matches_drag((105, 211), (275, 211), stale));
+        // A taller stale selection that happens to touch the drag point is
+        // rejected by the vertical-extent check.
+        let tall_stale = rect(100.0, 205.0, 260.0, 120.0);
+        assert!(!ax_selection_matches_drag((105, 211), (275, 211), tall_stale));
+    }
+
+    #[test]
+    fn fresh_multi_line_drag_matches() {
+        let bounds = rect(100.0, 200.0, 260.0, 66.0);
+        assert!(ax_selection_matches_drag((105, 211), (250, 266), bounds));
+    }
 }
