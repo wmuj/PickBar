@@ -183,6 +183,141 @@ pub fn configure_no_activate_window(win: &WebviewWindow) {
 #[cfg(not(target_os = "windows"))]
 pub fn configure_no_activate_window(_win: &WebviewWindow) {}
 
+/// Grip rectangle reported by the toolbar webview, in CSS pixels relative to
+/// the viewport (top-left origin). Only used on macOS by the native mouse-down
+/// monitor that starts the window drag synchronously.
+#[cfg(target_os = "macos")]
+static TOOLBAR_DRAG_REGION: std::sync::Mutex<Option<[f64; 4]>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NsPoint {
+    x: f64,
+    y: f64,
+}
+#[cfg(target_os = "macos")]
+unsafe impl objc2::Encode for NsPoint {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+        "CGPoint",
+        &[objc2::Encoding::Double, objc2::Encoding::Double],
+    );
+}
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NsSize {
+    width: f64,
+    height: f64,
+}
+#[cfg(target_os = "macos")]
+unsafe impl objc2::Encode for NsSize {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+        "CGSize",
+        &[objc2::Encoding::Double, objc2::Encoding::Double],
+    );
+}
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NsRect {
+    origin: NsPoint,
+    size: NsSize,
+}
+#[cfg(target_os = "macos")]
+unsafe impl objc2::Encode for NsRect {
+    const ENCODING: objc2::Encoding =
+        objc2::Encoding::Struct("CGRect", &[NsPoint::ENCODING, NsSize::ENCODING]);
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_toolbar_drag_region(x: f64, y: f64, width: f64, height: f64) {
+    if let Ok(mut slot) = TOOLBAR_DRAG_REGION.lock() {
+        *slot = Some([x, y, width, height]);
+    }
+}
+
+/// Intercept left mouse-downs on the toolbar's drag grip natively and start
+/// the window drag right there, synchronously, using the real NSEvent.
+///
+/// The JS `startDragging()` command goes through async IPC: by the time it
+/// runs on the main thread the mouse-down has already been dispatched, and on
+/// the first click of an inactive app it has also been consumed by activation.
+/// `performWindowDragWithEvent:` then gets a stale/wrong event, which made the
+/// first click jump the window and required a second click to actually drag.
+/// A local NSEvent monitor runs before AppKit dispatches the event, so we can
+/// activate the app, make the toolbar key and hand the exact mouse-down event
+/// to AppKit's native drag loop in one step. Clicks outside the grip are
+/// passed through untouched so toolbar buttons keep working normally.
+#[cfg(target_os = "macos")]
+pub fn install_toolbar_drag_monitor(win: &WebviewWindow) {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+
+    let Ok(ns_window) = win.ns_window() else {
+        return;
+    };
+    let window_ptr = ns_window as usize;
+
+    let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        unsafe {
+            if event.is_null() {
+                return event;
+            }
+            let target = window_ptr as *mut AnyObject;
+            let event_window: *mut AnyObject = objc2::msg_send![event, window];
+            if event_window != target {
+                return event;
+            }
+            let Some([gx, gy, gw, gh]) = TOOLBAR_DRAG_REGION.lock().ok().and_then(|g| *g) else {
+                return event;
+            };
+            let loc: NsPoint = objc2::msg_send![event, locationInWindow];
+            let frame: NsRect = objc2::msg_send![target, frame];
+            // AppKit window coordinates are bottom-left based; the webview
+            // reports its grip rect with a top-left origin.
+            let x = loc.x;
+            let y = frame.size.height - loc.y;
+            let pad = 2.0;
+            if x < gx - pad || x > gx + gw + pad || y < gy - pad || y > gy + gh + pad {
+                return event;
+            }
+
+            // Mirror what AppKit does for a click on a background window's
+            // titlebar: activate the app, make the clicked window key, then
+            // run the native drag loop with this exact mouse-down event.
+            let ns_app: *mut AnyObject =
+                objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+            let active: bool = objc2::msg_send![ns_app, isActive];
+            if !active {
+                let _: () = objc2::msg_send![ns_app, activateIgnoringOtherApps: true];
+            }
+            let _: () = objc2::msg_send![target, makeKeyWindow];
+            let _: () = objc2::msg_send![target, performWindowDragWithEvent: event];
+            std::ptr::null_mut()
+        }
+    });
+
+    unsafe {
+        // NSEventMaskLeftMouseDown == 1 << NSEventTypeLeftMouseDown (1)
+        let mask: u64 = 1 << 1;
+        let _monitor: *mut AnyObject = objc2::msg_send![
+            objc2::class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: mask,
+            handler: &*handler
+        ];
+        // The monitor is owned by AppKit for the lifetime of the process;
+        // keep the block alive as well.
+        std::mem::forget(handler);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_toolbar_drag_monitor(_win: &WebviewWindow) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_toolbar_drag_region(_x: f64, _y: f64, _width: f64, _height: f64) {}
+
 #[cfg(target_os = "windows")]
 fn show_without_stealing_focus(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
     use windows::Win32::Foundation::HWND;
