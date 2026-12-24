@@ -94,6 +94,7 @@ export interface ResultOpenPayload {
   editable: boolean
   isWord: boolean
   imageDataUrl?: string | null
+  pinned?: boolean
 }
 
 export interface StreamEventPayload {

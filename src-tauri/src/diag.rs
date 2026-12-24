@@ -62,6 +62,7 @@ impl DiagLog {
              Backend: {:?} | DoubaoTransport: {:?} | BilibiliModel: {}\n\
              DoubaoLoggedIn: {} (cookies: {}, lastChannel: {}, workerAlive: {})\n\
              Theme: {} | TargetLang: {} | TtsVoice: {}\n\
+             AutoLaunch: config={} | system={}\n\
              Shortcuts: select=`{}` capture=`{}` input=`{}`\n\
              EnabledActions: {:?}\n\
              ExcludedAppsCount: {}\n\
@@ -80,6 +81,8 @@ impl DiagLog {
             cfg.theme,
             cfg.default_target_lang,
             cfg.tts_voice,
+            cfg.auto_launch,
+            crate::autostart::status(),
             cfg.shortcut,
             cfg.capture_shortcut,
             cfg.input_shortcut,

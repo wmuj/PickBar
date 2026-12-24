@@ -88,7 +88,8 @@ export function SettingsView() {
   const [probing, setProbing] = useState(false)
   const [probeResult, setProbeResult] = useState<{ ok: boolean; msg: string } | null>(null)
   const probeSeqRef = useRef(0)
-  const [savingMsg, setSavingMsg] = useState('')
+  const [savingMsg, setSavingMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  const [autoLaunchError, setAutoLaunchError] = useState('')
   const [qrState, setQrState] = useState<QrLoginEvent>({ stage: 'idle', dataUrl: null, hint: '' })
 
   // Custom prompts editor
@@ -162,14 +163,21 @@ export function SettingsView() {
   }, [historyQuery, starredOnly])
 
   const patchConfig = async (next: AppConfig) => {
+    const prev = config
+    const autoLaunchChanged = Boolean(prev && prev.autoLaunch !== next.autoLaunch)
+    if (autoLaunchChanged) setAutoLaunchError('')
     setConfig(next)
     try {
       const saved = await invoke<AppConfig>('update_config', { next })
       setConfig(saved)
-      setSavingMsg('已保存')
-      setTimeout(() => setSavingMsg(''), 1200)
+      setSavingMsg({ ok: true, text: '已保存' })
+      setTimeout(() => setSavingMsg((cur) => (cur?.ok ? null : cur)), 1200)
     } catch (err) {
-      setSavingMsg(String(err))
+      const msg = String(err)
+      setSavingMsg({ ok: false, text: msg })
+      setTimeout(() => setSavingMsg((cur) => (!cur?.ok && cur?.text === msg ? null : cur)), 4500)
+      if (prev) setConfig(prev)
+      if (autoLaunchChanged) setAutoLaunchError(msg)
     }
   }
 
@@ -324,7 +332,14 @@ export function SettingsView() {
           </div>
         </div>
         <div className="btn-row" style={{ alignItems: 'center' }}>
-          {savingMsg && <span className="pill-badge ok">{savingMsg}</span>}
+          {savingMsg && (
+            <span
+              className={`pill-badge ${savingMsg.ok ? 'ok' : 'err'}`}
+              title={savingMsg.text}
+            >
+              {savingMsg.ok ? savingMsg.text : '保存失败'}
+            </span>
+          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -864,9 +879,14 @@ export function SettingsView() {
             </div>
 
             <div className="field-row">
-              <div>
+              <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="field-label">开机自动启动</div>
                 <div className="field-desc">静默驻留系统托盘，开机即享划词</div>
+                {autoLaunchError && (
+                  <div className="field-error" role="alert">
+                    {autoLaunchError}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
