@@ -1159,7 +1159,7 @@ export function SettingsView() {
                 <Stethoscope size={15} />
                 诊断与版本
               </div>
-              <span className="pill-badge neutral">v{platform?.version || '0.3.0'}</span>
+              <span className="pill-badge neutral">v{platform?.version || '0.3.1'}</span>
             </div>
             <div className="btn-row">
               <button type="button" className="btn btn-sm" onClick={() => void handleCopyDiag()}>
@@ -1180,7 +1180,7 @@ export function SettingsView() {
           </section>
 
           <footer className="settings-footer">
-            轻划 PickBar v{platform?.version || '0.3.0'} ({platform?.os || 'desktop'}/{platform?.arch || ''}) · MIT Open Source · 关闭本窗口立即销毁释放内存
+            轻划 PickBar v{platform?.version || '0.3.1'} ({platform?.os || 'desktop'}/{platform?.arch || ''}) · MIT Open Source · 关闭本窗口立即销毁释放内存
           </footer>
         </main>
       ) : (
