@@ -801,6 +801,11 @@ select {
   color: var(--text-secondary);
 }
 
+.pill-badge.err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .segment {
   display: grid;
   grid-auto-flow: column;
@@ -898,6 +903,15 @@ select {
   font-size: 11px;
   color: var(--text-muted);
   margin-top: 2px;
+}
+
+.field-error {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--danger);
+  white-space: normal;
+  word-break: break-word;
 }
 
 .text-input,

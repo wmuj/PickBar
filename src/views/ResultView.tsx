@@ -94,6 +94,8 @@ export function ResultView() {
   const activeReqRef = useRef<string>('')
   const bodyRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const historyOpenRef = useRef(false)
+  const pinSeqRef = useRef(0)
 
   const handleResizeMouseDown = (dir: ResizeDirection) => (e: React.MouseEvent) => {
     if (e.button !== 0) return
@@ -108,6 +110,19 @@ export function ResultView() {
   }
 
   useEffect(() => {
+    historyOpenRef.current = historyOpen
+  }, [historyOpen])
+
+  const closeResultWindow = () => {
+    pinSeqRef.current += 1
+    stopSpeaking()
+    setSpeakingTarget(null)
+    setSpeakingLoading(null)
+    setPinned(false)
+    void invoke('hide_result_window')
+  }
+
+  useEffect(() => {
     document.body.className = 'view-transparent'
     invoke<string>('get_effective_theme').then(applyResolvedTheme)
 
@@ -117,6 +132,8 @@ export function ResultView() {
       stopSpeaking()
       setSpeakingTarget(null)
       setSpeakingLoading(null)
+      pinSeqRef.current += 1
+      setPinned(Boolean(ev.payload.pinned))
       setSession(ev.payload)
       setHistoryOpen(false)
       setContent('')
@@ -134,6 +151,11 @@ export function ResultView() {
           setTimeout(() => inputRef.current?.focus(), 40)
         }
       }
+    })
+
+    const unPinned = listen<boolean>('result:pinned', (ev) => {
+      pinSeqRef.current += 1
+      setPinned(Boolean(ev.payload))
     })
 
     const unStream = listen<StreamEventPayload>('ai:stream', (ev) => {
@@ -165,14 +187,11 @@ export function ResultView() {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (historyOpen) {
+        if (historyOpenRef.current) {
           setHistoryOpen(false)
           return
         }
-        stopSpeaking()
-        setSpeakingTarget(null)
-        setSpeakingLoading(null)
-        void invoke('hide_result_window')
+        closeResultWindow()
       }
     }
     window.addEventListener('keydown', onKey)
@@ -180,10 +199,11 @@ export function ResultView() {
     return () => {
       unTheme.then((f) => f())
       unOpen.then((f) => f())
+      unPinned.then((f) => f())
       unStream.then((f) => f())
       window.removeEventListener('keydown', onKey)
     }
-  }, [historyOpen])
+  }, [])
 
   useEffect(() => {
     if (streaming && bodyRef.current) {
@@ -267,9 +287,15 @@ export function ResultView() {
   }
 
   const togglePin = async () => {
+    const seq = ++pinSeqRef.current
     const next = !pinned
     setPinned(next)
-    await invoke('set_result_pinned', { pinned: next })
+    try {
+      const saved = await invoke<boolean>('set_result_pinned', { pinned: next })
+      if (pinSeqRef.current === seq) setPinned(Boolean(saved))
+    } catch {
+      if (pinSeqRef.current === seq) setPinned(!next)
+    }
   }
 
   const handleCopy = async () => {
@@ -393,12 +419,7 @@ export function ResultView() {
             <button
               type="button"
               className="icon-btn"
-              onClick={() => {
-                stopSpeaking()
-                setSpeakingTarget(null)
-                setSpeakingLoading(null)
-                void invoke('hide_result_window')
-              }}
+              onClick={closeResultWindow}
               title="关闭 (Esc)"
             >
               <X size={15} />

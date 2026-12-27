@@ -1,3 +1,4 @@
+mod autostart;
 mod config;
 mod diag;
 mod doubao;
@@ -31,7 +32,6 @@ use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Listener, Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tts::synthesize_doubao_tts;
 use uuid::Uuid;
@@ -95,6 +95,7 @@ pub struct ResultOpenPayload {
     pub editable: bool,
     pub is_word: bool,
     pub image_data_url: Option<String>,
+    pub pinned: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -143,7 +144,10 @@ pub fn quit_pickbar(app: &AppHandle) {
 
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> AppConfig {
-    state.config.lock().unwrap().clone()
+    let real = autostart::is_enabled();
+    let mut cfg = state.config.lock().unwrap();
+    cfg.auto_launch = real;
+    cfg.clone()
 }
 
 #[tauri::command]
@@ -161,6 +165,23 @@ fn update_config(
     let old = state.config.lock().unwrap().clone();
     next.result_width = old.result_width;
     next.result_height = old.result_height;
+
+    if old.auto_launch != next.auto_launch {
+        let action = if next.auto_launch { "enable" } else { "disable" };
+        let result = if next.auto_launch {
+            autostart::enable()
+        } else {
+            autostart::disable()
+        };
+        match &result {
+            Ok(()) => state.diag.push(&format!("autostart {} ok", action)),
+            Err(err) => state
+                .diag
+                .push(&format!("autostart {} failed: {}", action, err)),
+        }
+        result?;
+    }
+
     save_config(&app, &next)?;
 
     state.selection_ctrl.enabled.store(next.enabled, Ordering::SeqCst);
@@ -168,15 +189,6 @@ fn update_config(
 
     if let Some(item) = state.tray_enabled_item.lock().unwrap().as_ref() {
         let _ = item.set_checked(next.enabled);
-    }
-
-    if old.auto_launch != next.auto_launch {
-        let autolaunch = app.autolaunch();
-        if next.auto_launch {
-            let _ = autolaunch.enable();
-        } else {
-            let _ = autolaunch.disable();
-        }
     }
 
     if old.shortcut != next.shortcut {
@@ -379,6 +391,7 @@ fn trigger_toolbar_action(
         editable,
         is_word,
         image_data_url: None,
+        pinned: state.result_pinned.load(Ordering::SeqCst),
     };
     let _ = app.emit("result:open", open_payload);
 
@@ -549,6 +562,7 @@ fn submit_screen_capture(
         editable: false,
         is_word: false,
         image_data_url: Some(cropped.data_url),
+        pinned: state.result_pinned.load(Ordering::SeqCst),
     };
     let _ = app.emit("result:open", open_payload);
 
@@ -611,6 +625,7 @@ fn rerun_vision_action(
         editable: false,
         is_word: false,
         image_data_url: Some(data_url),
+        pinned: state.result_pinned.load(Ordering::SeqCst),
     };
     let _ = app.emit("result:open", open_payload);
 
@@ -640,14 +655,17 @@ fn cancel_ai_stream(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn set_result_pinned(app: AppHandle, state: State<'_, AppState>, pinned: bool) {
-    state.result_pinned.store(pinned, Ordering::SeqCst);
-    let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_handle.get_webview_window("result") {
-            let _ = win.set_always_on_top(true);
-        }
-    });
+fn set_result_pinned(app: AppHandle, pinned: bool) -> bool {
+    set_result_pinned_state(&app, pinned);
+    if pinned {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_handle.get_webview_window("result") {
+                let _ = win.set_always_on_top(true);
+            }
+        });
+    }
+    pinned
 }
 
 #[tauri::command]
@@ -663,10 +681,8 @@ fn set_toolbar_drag_region(x: f64, y: f64, width: f64, height: f64) {
 }
 
 #[tauri::command]
-fn hide_result_window(app: AppHandle, state: State<'_, AppState>) {
-    state.doubao.cancel_current_stream();
-    state.result_pinned.store(false, Ordering::SeqCst);
-    windows::hide_result(&app);
+fn hide_result_window(app: AppHandle) {
+    hide_result_and_unpin(&app, true);
 }
 
 #[tauri::command]
@@ -676,14 +692,9 @@ fn copy_text(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn replace_selection_text(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    text: String,
-) -> Result<(), String> {
-    state.doubao.cancel_current_stream();
+fn replace_selection_text(app: AppHandle, text: String) -> Result<(), String> {
     windows::hide_toolbar(&app);
-    windows::hide_result(&app);
+    hide_result_and_unpin(&app, true);
     paste_replacement(&text)
 }
 
@@ -833,6 +844,75 @@ fn get_latest_selection(state: State<'_, AppState>) -> Option<SelectionPayload> 
 // Helper routines
 // ---------------------------------------------------------------------------
 
+fn set_result_pinned_state(app: &AppHandle, pinned: bool) {
+    app.state::<AppState>()
+        .result_pinned
+        .store(pinned, Ordering::SeqCst);
+    let _ = app.emit("result:pinned", pinned);
+}
+
+fn hide_result_and_unpin(app: &AppHandle, cancel_stream: bool) {
+    if cancel_stream {
+        app.state::<AppState>().doubao.cancel_current_stream();
+    }
+    set_result_pinned_state(app, false);
+    windows::hide_result(app);
+}
+
+fn reconcile_autostart_at_startup(app: &AppHandle, cfg: &mut AppConfig) {
+    let status = autostart::status();
+    let state = app.state::<AppState>();
+    match status {
+        autostart::AutostartStatus::Enabled => {
+            if !cfg.auto_launch {
+                cfg.auto_launch = true;
+                state.diag.push("autostart: OS enabled; synced autoLaunch=true");
+                *state.config.lock().unwrap() = cfg.clone();
+                let _ = save_config(app, cfg);
+            }
+        }
+        autostart::AutostartStatus::Missing | autostart::AutostartStatus::StalePath => {
+            if cfg.auto_launch {
+                if cfg!(debug_assertions) {
+                    // Never rewrite the real Run key / LaunchAgent from a dev build;
+                    // otherwise `pnpm tauri dev` would repoint an installed release's
+                    // autostart to target/debug/pickbar.exe. Manual toggling still works.
+                    state.diag.push(&format!(
+                        "autostart: debug build skips auto-repair ({})",
+                        status
+                    ));
+                } else {
+                    match autostart::enable() {
+                        Ok(()) => state.diag.push(&format!(
+                            "autostart: repaired {} entry for current exe",
+                            status
+                        )),
+                        Err(err) => {
+                            state
+                                .diag
+                                .push(&format!("autostart: repair failed ({}): {}", status, err));
+                            cfg.auto_launch = false;
+                            *state.config.lock().unwrap() = cfg.clone();
+                            let _ = save_config(app, cfg);
+                        }
+                    }
+                }
+            }
+        }
+        autostart::AutostartStatus::DisabledBySystem => {
+            state
+                .diag
+                .push("autostart: disabled by system (StartupApproved); keeping disabled");
+            if cfg.auto_launch {
+                cfg.auto_launch = false;
+                *state.config.lock().unwrap() = cfg.clone();
+                let _ = save_config(app, cfg);
+            }
+        }
+        autostart::AutostartStatus::Unsupported => {}
+    }
+}
+
 fn open_quick_input_window(app: &AppHandle) {
     windows::hide_toolbar(app);
     let state = app.state::<AppState>();
@@ -857,6 +937,7 @@ fn open_quick_input_window(app: &AppHandle) {
         editable: false,
         is_word: false,
         image_data_url: None,
+        pinned: state.result_pinned.load(Ordering::SeqCst),
     };
     let _ = app.emit("result:open", open_payload);
 }
@@ -864,7 +945,7 @@ fn open_quick_input_window(app: &AppHandle) {
 fn open_capture_overlay(app: &AppHandle) -> Result<(), String> {
     crate::selection::debug_log("open_capture_overlay enter");
     windows::hide_toolbar(app);
-    windows::hide_result(app);
+    hide_result_and_unpin(app, true);
 
     if let Some(existing) = app.get_webview_window("capture") {
         let _ = existing.destroy();
@@ -1204,14 +1285,10 @@ pub fn run() {
             windows::open_settings_window(app, &pref);
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
         .setup(|app| {
             let handle = app.handle().clone();
             configure_activation_policy(&handle);
-            let cfg = load_config(&handle);
+            let mut cfg = load_config(&handle);
             let session = load_doubao_session(&handle);
             let is_logged_in = session.is_logged_in();
 
@@ -1242,6 +1319,8 @@ pub fn run() {
                 tray_enabled_item: Mutex::new(None),
             });
 
+            reconcile_autostart_at_startup(&handle, &mut cfg);
+
             if let Some(toolbar_win) = app.get_webview_window("toolbar") {
                 windows::configure_no_activate_window(&toolbar_win);
                 windows::install_toolbar_drag_monitor(&toolbar_win);
@@ -1251,6 +1330,17 @@ pub fn run() {
                 let h_res = handle.clone();
                 let win_ref = result_win.clone();
                 result_win.on_window_event(move |ev| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                        let quitting = h_res
+                            .state::<AppState>()
+                            .is_quitting
+                            .load(Ordering::SeqCst);
+                        if !quitting {
+                            api.prevent_close();
+                            hide_result_and_unpin(&h_res, true);
+                        }
+                        return;
+                    }
                     if let tauri::WindowEvent::Resized(phys) = ev {
                         let st = h_res.state::<AppState>();
                         let suppressed = st
