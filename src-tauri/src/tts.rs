@@ -16,6 +16,42 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 
 pub const DEFAULT_CN_SPEAKER: &str = "zh_female_taozi_conversation_v4_wvae_bigtts";
 pub const DEFAULT_EN_SPEAKER: &str = "en_female_sarah_conversation_bigtts";
+pub const TTS_RATE_MIN: i32 = -50;
+pub const TTS_RATE_MAX: i32 = 100;
+
+/// Clamp speech rate to Doubao TTS supported bounds (`-50` = 0.5x, `0` = 1.0x, `100` = 2.0x).
+pub fn clamp_tts_rate(rate: i32) -> i32 {
+    rate.clamp(TTS_RATE_MIN, TTS_RATE_MAX)
+}
+
+fn build_tts_cache_key(speaker: &str, speech_rate: i32, text: &str) -> String {
+    format!("{}|{}|{}", speaker, clamp_tts_rate(speech_rate), text)
+}
+
+fn build_tts_ws_url(
+    speaker: &str,
+    lang: &str,
+    speech_rate: i32,
+    device_id: &str,
+    web_id: &str,
+) -> Result<Url, String> {
+    let rate_str = clamp_tts_rate(speech_rate).to_string();
+    Url::parse_with_params(
+        DOUBAO_TTS_WS,
+        &[
+            ("speaker", speaker),
+            ("format", "aac"),
+            ("speech_rate", rate_str.as_str()),
+            ("pitch", "0"),
+            ("language", lang),
+            ("aid", "497858"),
+            ("version_code", "20800"),
+            ("device_id", device_id),
+            ("web_id", web_id),
+        ],
+    )
+    .map_err(|e| format!("构造 TTS URL 失败: {}", e))
+}
 
 pub struct TtsCache {
     entries: Mutex<VecDeque<(String, String)>>,
@@ -89,6 +125,7 @@ pub async fn synthesize_doubao_tts(
     cache: &TtsCache,
     raw_text: &str,
     voice_pref: &str,
+    speech_rate: i32,
 ) -> Result<String, String> {
     if !session.is_logged_in() {
         return Err("尚未登录豆包账号".to_string());
@@ -98,8 +135,9 @@ pub async fn synthesize_doubao_tts(
         return Err("朗读文本为空".to_string());
     }
 
+    let rate = clamp_tts_rate(speech_rate);
     let (speaker, lang) = pick_speaker_and_lang(&text, voice_pref);
-    let cache_key = format!("{}|{}", speaker, text);
+    let cache_key = build_tts_cache_key(speaker, rate, &text);
     if let Some(hit) = cache.get(&cache_key) {
         return Ok(hit);
     }
@@ -115,21 +153,7 @@ pub async fn synthesize_doubao_tts(
         session.web_id.as_str()
     };
 
-    let url = Url::parse_with_params(
-        DOUBAO_TTS_WS,
-        &[
-            ("speaker", speaker),
-            ("format", "aac"),
-            ("speech_rate", "0"),
-            ("pitch", "0"),
-            ("language", lang),
-            ("aid", "497858"),
-            ("version_code", "20800"),
-            ("device_id", device_id),
-            ("web_id", web_id),
-        ],
-    )
-    .map_err(|e| format!("构造 TTS URL 失败: {}", e))?;
+    let url = build_tts_ws_url(speaker, lang, rate, device_id, web_id)?;
 
     let mut req = url
         .as_str()
@@ -221,5 +245,38 @@ mod tests {
         let (spk, lang) = pick_speaker_and_lang("你好，轻划", "auto");
         assert_eq!(spk, DEFAULT_CN_SPEAKER);
         assert_eq!(lang, "zh");
+    }
+
+    #[test]
+    fn clamps_tts_speech_rate_to_doubao_limits() {
+        assert_eq!(clamp_tts_rate(-999), TTS_RATE_MIN);
+        assert_eq!(clamp_tts_rate(-50), -50);
+        assert_eq!(clamp_tts_rate(0), 0);
+        assert_eq!(clamp_tts_rate(40), 40);
+        assert_eq!(clamp_tts_rate(100), 100);
+        assert_eq!(clamp_tts_rate(250), TTS_RATE_MAX);
+    }
+
+    #[test]
+    fn includes_speech_rate_in_cache_key_and_ws_url() {
+        let k_slow = build_tts_cache_key(DEFAULT_EN_SPEAKER, -30, "Hello world");
+        let k_normal = build_tts_cache_key(DEFAULT_EN_SPEAKER, 0, "Hello world");
+        assert_ne!(k_slow, k_normal);
+        assert_eq!(
+            build_tts_cache_key(DEFAULT_EN_SPEAKER, -200, "Hello world"),
+            build_tts_cache_key(DEFAULT_EN_SPEAKER, -50, "Hello world")
+        );
+
+        let url = build_tts_ws_url(DEFAULT_EN_SPEAKER, "en", -30, "dev1", "web1").unwrap();
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("speech_rate").map(String::as_str), Some("-30"));
+
+        let url_clamped = build_tts_ws_url(DEFAULT_EN_SPEAKER, "en", 180, "dev1", "web1").unwrap();
+        let params_clamped: std::collections::HashMap<_, _> =
+            url_clamped.query_pairs().into_owned().collect();
+        assert_eq!(
+            params_clamped.get("speech_rate").map(String::as_str),
+            Some("100")
+        );
     }
 }

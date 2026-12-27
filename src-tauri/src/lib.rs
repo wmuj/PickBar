@@ -165,6 +165,7 @@ fn update_config(
     let old = state.config.lock().unwrap().clone();
     next.result_width = old.result_width;
     next.result_height = old.result_height;
+    next.tts_rate = tts::clamp_tts_rate(next.tts_rate);
 
     if old.auto_launch != next.auto_launch {
         let action = if next.auto_launch { "enable" } else { "disable" };
@@ -420,10 +421,25 @@ fn trigger_toolbar_action(
 }
 
 #[tauri::command]
-async fn synthesize_speech(state: State<'_, AppState>, text: String) -> Result<String, String> {
+async fn synthesize_speech(
+    state: State<'_, AppState>,
+    text: String,
+    rate: Option<i32>,
+) -> Result<String, String> {
     let session = state.doubao.session.lock().unwrap().clone();
-    let voice_pref = state.config.lock().unwrap().tts_voice.clone();
-    synthesize_doubao_tts(&session, &state.doubao.tts_cache, &text, &voice_pref).await
+    let (voice_pref, configured_rate) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.tts_voice.clone(), cfg.tts_rate)
+    };
+    let effective_rate = rate.unwrap_or(configured_rate);
+    synthesize_doubao_tts(
+        &session,
+        &state.doubao.tts_cache,
+        &text,
+        &voice_pref,
+        effective_rate,
+    )
+    .await
 }
 
 /// macOS shows the menu bar of the *frontmost* application. A borderless

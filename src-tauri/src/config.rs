@@ -86,6 +86,8 @@ pub struct AppConfig {
     pub input_shortcut: String,
     #[serde(default = "default_tts_voice")]
     pub tts_voice: String,
+    #[serde(default)]
+    pub tts_rate: i32,
     pub auto_launch: bool,
     pub enabled_actions: Vec<String>,
     pub excluded_apps: Vec<String>,
@@ -111,6 +113,7 @@ impl Default for AppConfig {
             capture_shortcut: default_capture_shortcut(),
             input_shortcut: default_input_shortcut(),
             tts_voice: default_tts_voice(),
+            tts_rate: 0,
             auto_launch: false,
             enabled_actions: vec![
                 "translate".to_string(),
@@ -237,6 +240,7 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
     {
         cfg.enabled_actions = AppConfig::default().enabled_actions;
     }
+    cfg.tts_rate = crate::tts::clamp_tts_rate(cfg.tts_rate);
     cfg
 }
 
@@ -272,4 +276,33 @@ pub fn clear_doubao_session(app: &AppHandle) -> Result<(), String> {
         let _ = fs::remove_file(path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_config_without_tts_rate() {
+        let legacy_json = r#"{
+            "enabled": true,
+            "backend": "doubao",
+            "doubaoTransport": "auto",
+            "defaultTargetLang": "auto",
+            "theme": "system",
+            "shortcut": "Alt+D",
+            "autoLaunch": false,
+            "enabledActions": ["translate"],
+            "excludedApps": [],
+            "openai": {
+                "baseUrl": "https://api.openai.com/v1",
+                "apiKey": "",
+                "model": "gpt-4o-mini"
+            }
+        }"#;
+        let parsed: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy config should parse");
+        assert_eq!(parsed.tts_rate, 0);
+        assert_eq!(parsed.tts_voice, "auto");
+    }
 }

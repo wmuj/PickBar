@@ -5,6 +5,22 @@ import { invoke } from '@tauri-apps/api/core'
  * and seamless offline WebView SpeechSynthesis fallback when not logged into Doubao.
  */
 
+export const TTS_RATE_MIN = -50
+export const TTS_RATE_MAX = 100
+
+export function clampTtsRate(rate: number): number {
+  if (!Number.isFinite(rate)) return 0
+  return Math.max(TTS_RATE_MIN, Math.min(TTS_RATE_MAX, Math.round(rate)))
+}
+
+export function formatTtsRateLabel(rate: number): string {
+  const clamped = clampTtsRate(rate)
+  const multiplier = (1 + clamped / 100).toFixed(1)
+  if (clamped === 0) return '1.0x（默认）'
+  const sign = clamped > 0 ? '+' : ''
+  return `${multiplier}x (${sign}${clamped}%)`
+}
+
 let currentUtterance: SpeechSynthesisUtterance | null = null
 let currentAudio: HTMLAudioElement | null = null
 let currentBlobUrl: string | null = null
@@ -74,6 +90,7 @@ export function stopSpeaking() {
 function fallbackSpeechSynthesis(
   cleaned: string,
   seq: number,
+  ttsRate: number,
   callbacks?: { onStart?: () => void; onEnd?: () => void }
 ) {
   if (seq !== playSeq) return
@@ -84,7 +101,9 @@ function fallbackSpeechSynthesis(
   const lang = detectSpeechLang(cleaned)
   const utter = new SpeechSynthesisUtterance(cleaned.slice(0, 1200))
   utter.lang = lang
-  utter.rate = lang.startsWith('en') ? 0.98 : 1.05
+  const baseRate = lang.startsWith('en') ? 0.98 : 1.05
+  const multiplier = 1 + clampTtsRate(ttsRate) / 100
+  utter.rate = Math.max(0.5, Math.min(2.1, Number((baseRate * multiplier).toFixed(2))))
   const voice = pickBestVoice(lang)
   if (voice) utter.voice = voice
 
@@ -115,7 +134,7 @@ function base64ToBlobUrl(b64: string, mime: string): string {
 
 export function speakText(
   text: string,
-  callbacks?: { onLoading?: () => void; onStart?: () => void; onEnd?: () => void }
+  callbacks?: { onLoading?: () => void; onStart?: () => void; onEnd?: () => void; rate?: number }
 ): boolean {
   const cleaned = text.trim().replace(/[*#`>_~]/g, ' ').replace(/\s+/g, ' ')
   if (!cleaned || typeof window === 'undefined') {
@@ -125,11 +144,30 @@ export function speakText(
 
   stopSpeaking()
   const seq = playSeq
+  const rateOverride = typeof callbacks?.rate === 'number' ? clampTtsRate(callbacks.rate) : undefined
   callbacks?.onLoading?.()
+
+  const runFallback = () => {
+    void (async () => {
+      let effectiveRate = rateOverride
+      if (effectiveRate === undefined) {
+        try {
+          const cfg = await invoke<{ ttsRate?: number }>('get_config')
+          effectiveRate = clampTtsRate(cfg?.ttsRate ?? 0)
+        } catch {
+          effectiveRate = 0
+        }
+      }
+      fallbackSpeechSynthesis(cleaned, seq, effectiveRate, callbacks)
+    })()
+  }
 
   void (async () => {
     try {
-      const b64Aac = await invoke<string>('synthesize_speech', { text: cleaned })
+      const b64Aac = await invoke<string>('synthesize_speech', {
+        text: cleaned,
+        ...(rateOverride !== undefined ? { rate: rateOverride } : {})
+      })
       if (seq !== playSeq) return
 
       const blobUrl = base64ToBlobUrl(b64Aac, 'audio/aac')
@@ -146,13 +184,13 @@ export function speakText(
       }
       audio.onerror = () => {
         if (currentAudio === audio) cleanupAudio()
-        fallbackSpeechSynthesis(cleaned, seq, callbacks)
+        runFallback()
       }
 
       await audio.play()
     } catch {
       cleanupAudio()
-      fallbackSpeechSynthesis(cleaned, seq, callbacks)
+      runFallback()
     }
   })()
 

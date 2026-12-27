@@ -24,6 +24,7 @@ export interface AppConfig {
   captureShortcut: string
   inputShortcut: string
   ttsVoice: string
+  ttsRate?: number
   autoLaunch: boolean
   enabledActions: string[]
   excludedApps: string[]

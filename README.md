@@ -94,7 +94,7 @@
 
 ### 2. 豆包原生云端神经语音（WebSocket 真人音质）
 - Rust 原生直连 `wss://ws-samantha.doubao.com/samantha/audio/tts` 合成 ADTS AAC 音频流；
-- 划选英文单词/句子自动切换**豆包原生英文发音人**，内置 8 种中英音色与设置页一键试听；
+- 划选英文单词/句子自动切换**豆包原生英文发音人**，内置 8 种中英音色、**0.5x ~ 2.0x 语速滑块**（同步生效于豆包神经语音与离线系统朗读）与设置页一键试听；
 - 内置 **32 条音频 LRU 缓存**（二次点击喇叭 0ms 秒播），离线或未登录豆包时自动无缝回退系统语音。
 
 ### 3. 4K 瞬冻跨平台截图识图 / OCR（`Alt+S`）
@@ -171,7 +171,8 @@ PickBar/
 └── src-tauri/src/                   # Rust 原生核心引擎
     ├── lib.rs                       # Tauri 命令、pickbarcap 协议、快捷键与托盘调度
     ├── doubao.rs                    # 豆包零缓冲流式、哔哩翻译直连、OpenAI 流式与多模态识图
-    ├── tts.rs                       # 豆包 WebSocket 原生神经语音引擎 + 缓存
+    ├── tts.rs                       # 豆包 WebSocket 原生神经语音引擎（支持语速调节）+ 缓存
+    ├── autostart.rs                 # 零依赖原生开机自启（Win 注册表/StartupApproved & macOS LaunchAgent）
     ├── screenshot.rs                # Win 4K 零压缩 BMP / macOS CGDisplay 单屏去闪截屏
     ├── history.rs                   # 本地查词历史、星标生词本与 Anki TSV / MD 导出
     ├── diag.rs                      # 脱敏排障报告与 SemVer 更新检查

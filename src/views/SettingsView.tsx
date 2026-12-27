@@ -31,7 +31,13 @@ import {
   X
 } from 'lucide-react'
 import { ShortcutRecorder } from '../components/ShortcutRecorder'
-import { speakText } from '../lib/speech'
+import {
+  TTS_RATE_MAX,
+  TTS_RATE_MIN,
+  clampTtsRate,
+  formatTtsRateLabel,
+  speakText
+} from '../lib/speech'
 import {
   ALL_ACTIONS,
   AppConfig,
@@ -95,6 +101,10 @@ export function SettingsView() {
   // Custom prompts editor
   const [promptAction, setPromptAction] = useState<string>('translate')
   const [promptDraft, setPromptDraft] = useState<string>('')
+  const [ttsRateDraft, setTtsRateDraft] = useState<number>(0)
+  const ttsRateTimerRef = useRef<number | null>(null)
+  const configRef = useRef<AppConfig | null>(null)
+  configRef.current = config
 
   // Blacklist input
   const [newExcluded, setNewExcluded] = useState('')
@@ -212,10 +222,48 @@ export function SettingsView() {
   }
 
   const currentSavedPrompt = config?.customPrompts?.[promptAction] ?? ''
+  const currentSavedTtsRate = clampTtsRate(config?.ttsRate ?? 0)
 
   useEffect(() => {
     setPromptDraft(currentSavedPrompt)
   }, [promptAction, currentSavedPrompt])
+
+  useEffect(() => {
+    setTtsRateDraft(currentSavedTtsRate)
+  }, [currentSavedTtsRate])
+
+  useEffect(() => {
+    return () => {
+      if (ttsRateTimerRef.current !== null) {
+        window.clearTimeout(ttsRateTimerRef.current)
+      }
+    }
+  }, [])
+
+  const commitTtsRate = (rawRate: number) => {
+    if (ttsRateTimerRef.current !== null) {
+      window.clearTimeout(ttsRateTimerRef.current)
+      ttsRateTimerRef.current = null
+    }
+    const latest = configRef.current
+    if (!latest) return
+    const nextRate = clampTtsRate(rawRate)
+    setTtsRateDraft(nextRate)
+    if (nextRate === clampTtsRate(latest.ttsRate ?? 0)) return
+    void patchConfig({ ...latest, ttsRate: nextRate })
+  }
+
+  const handleTtsRateInput = (rawRate: number) => {
+    const nextRate = clampTtsRate(rawRate)
+    setTtsRateDraft(nextRate)
+    if (ttsRateTimerRef.current !== null) {
+      window.clearTimeout(ttsRateTimerRef.current)
+    }
+    ttsRateTimerRef.current = window.setTimeout(() => {
+      ttsRateTimerRef.current = null
+      commitTtsRate(nextRate)
+    }, 240)
+  }
 
   const saveCustomPrompt = async (actionId: string, rawText: string) => {
     if (!config) return
@@ -811,10 +859,58 @@ export function SettingsView() {
                     speakText(
                       config.ttsVoice === 'en_male'
                         ? 'PickBar native voice preview, crisp and natural.'
-                        : '你好，这是轻划豆包原生语音试听，Pronunciation check.'
+                        : '你好，这是轻划豆包原生语音试听，Pronunciation check.',
+                      { rate: ttsRateDraft }
                     )
                   }
                   title="试听当前豆包神经语音音色"
+                >
+                  <Volume2 size={13} />
+                  试听
+                </button>
+              </div>
+            </div>
+
+            <div className="field-row">
+              <div>
+                <div className="field-label">语音朗读语速</div>
+                <div className="field-desc">调节豆包神经语音与离线系统朗读语速（长英文句子建议 0.7x ~ 0.9x）</div>
+              </div>
+              <div className="rate-control">
+                <input
+                  type="range"
+                  className="range-slider"
+                  min={TTS_RATE_MIN}
+                  max={TTS_RATE_MAX}
+                  step={10}
+                  value={ttsRateDraft}
+                  aria-label="语音朗读语速"
+                  onChange={(e) => handleTtsRateInput(Number(e.target.value))}
+                  onPointerUp={(e) => commitTtsRate(Number(e.currentTarget.value))}
+                  onKeyUp={(e) => commitTtsRate(Number(e.currentTarget.value))}
+                  onBlur={(e) => commitTtsRate(Number(e.currentTarget.value))}
+                />
+                <span className="rate-badge">{formatTtsRateLabel(ttsRateDraft)}</span>
+                {ttsRateDraft !== 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => commitTtsRate(0)}
+                    title="恢复默认语速 (1.0x)"
+                  >
+                    重置
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    speakText(
+                      'Adjusting the speech rate makes full English sentences much easier to follow.',
+                      { rate: ttsRateDraft }
+                    )
+                  }
+                  title="以当前语速试听英文长句"
                 >
                   <Volume2 size={13} />
                   试听
