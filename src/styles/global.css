@@ -894,6 +894,93 @@ select {
   padding-bottom: 0;
 }
 
+.field-block {
+  padding: 9px 0 11px;
+  border-bottom: 1px solid var(--border);
+}
+
+.field-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 9px;
+}
+
+.sortable-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sortable-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 5px 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: grab;
+  transition: opacity 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sortable-chip:active {
+  cursor: grabbing;
+}
+
+.sortable-chip.is-dragging {
+  opacity: 0.45;
+}
+
+.sortable-chip.is-drop-target {
+  box-shadow: 0 0 0 2px var(--accent);
+  transform: translateY(-1px);
+}
+
+.sortable-grip {
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.sortable-label {
+  padding: 0 3px 0 1px;
+}
+
+.sortable-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  padding: 0;
+}
+
+.sortable-btn:hover:not(:disabled) {
+  background: rgba(47, 107, 255, 0.16);
+  opacity: 1;
+}
+
+.sortable-btn:disabled {
+  opacity: 0.24;
+  cursor: default;
+}
+
+.sortable-remove:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .field-label {
   font-size: 12.5px;
   font-weight: 500;

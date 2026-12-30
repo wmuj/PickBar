@@ -27,6 +27,7 @@ export interface AppConfig {
   ttsRate?: number
   autoLaunch: boolean
   enabledActions: string[]
+  toolbarOffset?: number
   excludedApps: string[]
   openai: OpenAiConfig
   customPrompts?: Record<string, string>
@@ -190,6 +191,24 @@ export const CUSTOM_PROMPT_ACTIONS: CustomPromptActionMeta[] = [
     ]
   }
 ]
+
+export const DEFAULT_ENABLED_ACTIONS: string[] = [
+  'translate',
+  'explain',
+  'summarize',
+  'search',
+  'polish',
+  'copy'
+]
+
+export const DEFAULT_TOOLBAR_OFFSET = 14
+export const TOOLBAR_OFFSET_MIN = 4
+export const TOOLBAR_OFFSET_MAX = 80
+
+export function clampToolbarOffset(raw: number): number {
+  if (!Number.isFinite(raw)) return DEFAULT_TOOLBAR_OFFSET
+  return Math.max(TOOLBAR_OFFSET_MIN, Math.min(TOOLBAR_OFFSET_MAX, Math.round(raw)))
+}
 
 export const ALL_ACTIONS: ActionMeta[] = [
   { id: 'translate', label: '翻译', shortLabel: '翻译' },

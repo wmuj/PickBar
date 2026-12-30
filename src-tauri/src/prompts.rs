@@ -182,6 +182,7 @@ pub fn build_action_prompt(
             ability_param: Some(
                 json!({
                     "scene_id": 20,
+                    "language": "zh",
                     "text": trimmed,
                     "web_content": trimmed
                 })
@@ -190,20 +191,12 @@ pub fn build_action_prompt(
             reference_text: Some(trimmed.to_string()),
         },
         "summarize" => BuiltPrompt {
-            system: "你是精炼的文本总结助手。用 2~5 条简短要点提炼核心信息，保留关键结论与数据，不废话。".to_string(),
+            system: "你是精炼的文本总结助手。请直接对用户给出的文本进行总结：先用一句话概括核心主旨，再用 2~5 条简短要点提炼关键信息、结论与数据。直接输出总结结果本身，不要寒暄，不要要求用户再次提供原文。".to_string(),
             user: format!("请提炼以下内容的核心要点：\n{}", trimmed),
-            native_cmd: Some("总结".to_string()),
-            ability_type: Some(107),
-            ability_param: Some(
-                json!({
-                    "scene_id": 20,
-                    "template_key": "reference_text_summary",
-                    "text": trimmed,
-                    "web_content": trimmed
-                })
-                .to_string(),
-            ),
-            reference_text: Some(trimmed.to_string()),
+            native_cmd: None,
+            ability_type: None,
+            ability_param: None,
+            reference_text: None,
         },
         "search" => BuiltPrompt {
             system: "你是高效的 AI 搜索与知识检索助手。直接围绕用户选中的关键词或问题，给出最新、准确、条理清晰的要点解答。".to_string(),
@@ -410,5 +403,18 @@ mod tests {
             Some("翻译为{lang}：{text}"),
         );
         assert!(p.user.contains("用户追问：再举两个例句"));
+    }
+
+    #[test]
+    fn summarize_embeds_source_text_in_doubao_payload() {
+        let sample = "轻划 PickBar 基于 Tauri v2 从零构建，主打轻量快速、开箱即用。";
+        let p = build_action_prompt("summarize", sample, "zh", None, None);
+        assert!(p.ability_type.is_none());
+        let payload = build_doubao_completion_payload(&p, "bot_1", "fp_1", true, None);
+        let text = payload["messages"][0]["content_block"][0]["content"]["text_block"]["text"]
+            .as_str()
+            .expect("text_block.text should be present");
+        assert!(text.contains(sample));
+        assert_eq!(payload["chat_ability"], json!({}));
     }
 }

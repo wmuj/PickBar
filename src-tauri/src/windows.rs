@@ -166,6 +166,7 @@ pub fn position_near_cursor(
     cursor_y: i32,
     logical_w: f64,
     logical_h: f64,
+    cursor_gap: f64,
     prefer_above: bool,
     steal_focus: bool,
 ) {
@@ -182,7 +183,7 @@ pub fn position_near_cursor(
             let (mon_x, mon_y, mon_w, mon_h) = macos_monitor_for_point(cursor_x, cursor_y);
             let margin = 12.0f64;
             let menu_pad = 26.0f64; // top menu bar / safe inset, in points
-            let gap = 14.0f64;
+            let gap = cursor_gap.clamp(0.0, 120.0);
             let max_w = (mon_w as f64 - margin * 2.0).max(1.0);
             let max_h = (mon_h as f64 - margin - menu_pad * 2.0).max(1.0);
             let w = logical_w.max(1.0).min(max_w);
@@ -264,7 +265,7 @@ pub fn position_near_cursor(
 
             let margin = (12.0 * scale).round() as i32;
             let taskbar_pad = (52.0 * scale).round() as i32;
-            let gap = (14.0 * scale).round() as i32;
+            let gap = (cursor_gap.clamp(0.0, 120.0) * scale).round() as i32;
 
             let max_phys_w = (mon_w - margin * 2).max(1);
             let max_phys_h = (mon_h - margin - taskbar_pad).max(1);

@@ -64,7 +64,7 @@ impl DiagLog {
              Theme: {} | TargetLang: {} | TtsVoice: {} (rate: {})\n\
              AutoLaunch: config={} | system={}\n\
              Shortcuts: select=`{}` capture=`{}` input=`{}`\n\
-             EnabledActions: {:?}\n\
+             EnabledActions: {:?} | ToolbarOffset: {}px\n\
              ExcludedAppsCount: {}\n\
              History: {} total ({} starred)\n\
              --- Recent Events ({}) ---\n{}\n",
@@ -88,6 +88,7 @@ impl DiagLog {
             cfg.capture_shortcut,
             cfg.input_shortcut,
             cfg.enabled_actions,
+            crate::config::clamp_toolbar_offset(cfg.toolbar_offset),
             cfg.excluded_apps.len(),
             history_total,
             history_starred,

@@ -5,11 +5,14 @@ import {
   Activity,
   BookMarked,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCopy,
   Copy,
   Cpu,
   Download,
   ExternalLink,
+  GripVertical,
   KeyRound,
   Keyboard,
   Loader2,
@@ -43,15 +46,20 @@ import {
   AppConfig,
   BILIBILI_MODELS,
   CUSTOM_PROMPT_ACTIONS,
+  DEFAULT_ENABLED_ACTIONS,
+  DEFAULT_TOOLBAR_OFFSET,
   DoubaoStatus,
   DoubaoTransport,
   HistoryItem,
   PlatformInfo,
   QrLoginEvent,
   TARGET_LANGUAGES,
+  TOOLBAR_OFFSET_MAX,
+  TOOLBAR_OFFSET_MIN,
   TTS_VOICES,
   UpdateCheckResult,
-  applyResolvedTheme
+  applyResolvedTheme,
+  clampToolbarOffset
 } from '../types'
 
 const OPENAI_PRESETS = [
@@ -103,6 +111,10 @@ export function SettingsView() {
   const [promptDraft, setPromptDraft] = useState<string>('')
   const [ttsRateDraft, setTtsRateDraft] = useState<number>(0)
   const ttsRateTimerRef = useRef<number | null>(null)
+  const [toolbarOffsetDraft, setToolbarOffsetDraft] = useState<number>(DEFAULT_TOOLBAR_OFFSET)
+  const toolbarOffsetTimerRef = useRef<number | null>(null)
+  const [draggingActionId, setDraggingActionId] = useState<string | null>(null)
+  const [dragOverActionId, setDragOverActionId] = useState<string | null>(null)
   const configRef = useRef<AppConfig | null>(null)
   configRef.current = config
 
@@ -201,6 +213,31 @@ export function SettingsView() {
     void patchConfig({ ...config, enabledActions: nextActions })
   }
 
+  const moveAction = (fromIndex: number, toIndex: number) => {
+    if (!config) return
+    const list = [...config.enabledActions]
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= list.length ||
+      toIndex >= list.length ||
+      fromIndex === toIndex
+    ) {
+      return
+    }
+    const [moved] = list.splice(fromIndex, 1)
+    list.splice(toIndex, 0, moved)
+    void patchConfig({ ...config, enabledActions: list })
+  }
+
+  const reorderActionById = (sourceId: string, targetId: string) => {
+    if (!config || sourceId === targetId) return
+    const fromIndex = config.enabledActions.indexOf(sourceId)
+    const toIndex = config.enabledActions.indexOf(targetId)
+    if (fromIndex === -1 || toIndex === -1) return
+    moveAction(fromIndex, toIndex)
+  }
+
   const addExcludedApp = (rawName: string) => {
     if (!config) return
     const name = rawName.trim()
@@ -223,6 +260,9 @@ export function SettingsView() {
 
   const currentSavedPrompt = config?.customPrompts?.[promptAction] ?? ''
   const currentSavedTtsRate = clampTtsRate(config?.ttsRate ?? 0)
+  const currentSavedToolbarOffset = clampToolbarOffset(
+    config?.toolbarOffset ?? DEFAULT_TOOLBAR_OFFSET
+  )
 
   useEffect(() => {
     setPromptDraft(currentSavedPrompt)
@@ -233,12 +273,44 @@ export function SettingsView() {
   }, [currentSavedTtsRate])
 
   useEffect(() => {
+    setToolbarOffsetDraft(currentSavedToolbarOffset)
+  }, [currentSavedToolbarOffset])
+
+  useEffect(() => {
     return () => {
       if (ttsRateTimerRef.current !== null) {
         window.clearTimeout(ttsRateTimerRef.current)
       }
+      if (toolbarOffsetTimerRef.current !== null) {
+        window.clearTimeout(toolbarOffsetTimerRef.current)
+      }
     }
   }, [])
+
+  const commitToolbarOffset = (rawOffset: number) => {
+    if (toolbarOffsetTimerRef.current !== null) {
+      window.clearTimeout(toolbarOffsetTimerRef.current)
+      toolbarOffsetTimerRef.current = null
+    }
+    const latest = configRef.current
+    if (!latest) return
+    const nextOffset = clampToolbarOffset(rawOffset)
+    setToolbarOffsetDraft(nextOffset)
+    if (nextOffset === clampToolbarOffset(latest.toolbarOffset ?? DEFAULT_TOOLBAR_OFFSET)) return
+    void patchConfig({ ...latest, toolbarOffset: nextOffset })
+  }
+
+  const handleToolbarOffsetInput = (rawOffset: number) => {
+    const nextOffset = clampToolbarOffset(rawOffset)
+    setToolbarOffsetDraft(nextOffset)
+    if (toolbarOffsetTimerRef.current !== null) {
+      window.clearTimeout(toolbarOffsetTimerRef.current)
+    }
+    toolbarOffsetTimerRef.current = window.setTimeout(() => {
+      toolbarOffsetTimerRef.current = null
+      commitToolbarOffset(nextOffset)
+    }, 240)
+  }
 
   const commitTtsRate = (rawRate: number) => {
     if (ttsRateTimerRef.current !== null) {
@@ -798,22 +870,167 @@ export function SettingsView() {
               />
             </div>
 
+            {(() => {
+              const actionById = new Map(ALL_ACTIONS.map((a) => [a.id, a]))
+              const enabledMetas = config.enabledActions
+                .map((id) => actionById.get(id))
+                .filter((a): a is NonNullable<typeof a> => Boolean(a))
+              const disabledMetas = ALL_ACTIONS.filter(
+                (a) => !config.enabledActions.includes(a.id)
+              )
+              const isDefaultActions =
+                config.enabledActions.length === DEFAULT_ENABLED_ACTIONS.length &&
+                config.enabledActions.every((id, i) => id === DEFAULT_ENABLED_ACTIONS[i])
+              return (
+                <div className="field-block">
+                  <div className="field-block-head">
+                    <div>
+                      <div className="field-label">工具栏动作与排序</div>
+                      <div className="field-desc">
+                        拖拽或点击箭头调整悬浮工具栏按钮顺序，排在首位将作为默认主按钮高亮
+                      </div>
+                    </div>
+                    {!isDefaultActions && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          void patchConfig({ ...config, enabledActions: [...DEFAULT_ENABLED_ACTIONS] })
+                        }
+                        title="恢复默认动作与顺序"
+                      >
+                        恢复默认
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="sortable-chips">
+                    {enabledMetas.map((a, idx) => (
+                      <div
+                        key={a.id}
+                        className={`sortable-chip${draggingActionId === a.id ? ' is-dragging' : ''}${
+                          dragOverActionId === a.id && draggingActionId !== a.id ? ' is-drop-target' : ''
+                        }`}
+                        draggable
+                        onDragStart={(e) => {
+                          setDraggingActionId(a.id)
+                          e.dataTransfer.effectAllowed = 'move'
+                          e.dataTransfer.setData('text/plain', a.id)
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault()
+                          e.dataTransfer.dropEffect = 'move'
+                          if (dragOverActionId !== a.id) setDragOverActionId(a.id)
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverActionId === a.id) setDragOverActionId(null)
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault()
+                          const sourceId =
+                            draggingActionId || e.dataTransfer.getData('text/plain')
+                          setDraggingActionId(null)
+                          setDragOverActionId(null)
+                          if (sourceId) reorderActionById(sourceId, a.id)
+                        }}
+                        onDragEnd={() => {
+                          setDraggingActionId(null)
+                          setDragOverActionId(null)
+                        }}
+                      >
+                        <GripVertical size={11} className="sortable-grip" />
+                        <span className="sortable-label">{a.label}</span>
+                        <button
+                          type="button"
+                          className="sortable-btn"
+                          disabled={idx === 0}
+                          onClick={() => moveAction(idx, idx - 1)}
+                          title="左移一位"
+                          aria-label={`左移${a.label}`}
+                        >
+                          <ChevronLeft size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sortable-btn"
+                          disabled={idx === enabledMetas.length - 1}
+                          onClick={() => moveAction(idx, idx + 1)}
+                          title="右移一位"
+                          aria-label={`右移${a.label}`}
+                        >
+                          <ChevronRight size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sortable-btn sortable-remove"
+                          disabled={enabledMetas.length <= 1}
+                          onClick={() => toggleAction(a.id)}
+                          title={enabledMetas.length <= 1 ? '至少保留 1 个动作' : `隐藏「${a.label}」`}
+                          aria-label={`隐藏${a.label}`}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {disabledMetas.length > 0 && (
+                    <div className="preset-row" style={{ marginTop: 8 }}>
+                      <span className="preset-label">未启用动作：</span>
+                      {disabledMetas.map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          className="chip"
+                          style={{ height: 24, fontSize: 11.5 }}
+                          onClick={() => toggleAction(a.id)}
+                          title={`添加到工具栏末尾：${a.label}`}
+                        >
+                          + {a.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
+
             <div className="field-row">
               <div>
-                <div className="field-label">工具栏动作</div>
-                <div className="field-desc">只留你高频使用的动作，保持悬浮条极简紧凑</div>
+                <div className="field-label">划词工具栏弹出距离</div>
+                <div className="field-desc">
+                  自定义划词后悬浮工具栏与光标的垂直间距（调大可避免遮挡上方文字）
+                </div>
               </div>
-              <div className="action-chips">
-                {ALL_ACTIONS.map((a) => (
+              <div className="rate-control">
+                <input
+                  type="range"
+                  className="range-slider"
+                  min={TOOLBAR_OFFSET_MIN}
+                  max={TOOLBAR_OFFSET_MAX}
+                  step={2}
+                  value={toolbarOffsetDraft}
+                  aria-label="划词工具栏弹出距离"
+                  onChange={(e) => handleToolbarOffsetInput(Number(e.target.value))}
+                  onPointerUp={(e) => commitToolbarOffset(Number(e.currentTarget.value))}
+                  onKeyUp={(e) => commitToolbarOffset(Number(e.currentTarget.value))}
+                  onBlur={(e) => commitToolbarOffset(Number(e.currentTarget.value))}
+                />
+                <span className="rate-badge">
+                  {toolbarOffsetDraft === DEFAULT_TOOLBAR_OFFSET
+                    ? `${toolbarOffsetDraft} px（默认）`
+                    : `${toolbarOffsetDraft} px`}
+                </span>
+                {toolbarOffsetDraft !== DEFAULT_TOOLBAR_OFFSET && (
                   <button
-                    key={a.id}
                     type="button"
-                    className={`chip ${config.enabledActions.includes(a.id) ? 'active' : ''}`}
-                    onClick={() => toggleAction(a.id)}
+                    className="btn btn-sm"
+                    onClick={() => commitToolbarOffset(DEFAULT_TOOLBAR_OFFSET)}
+                    title={`恢复默认距离 (${DEFAULT_TOOLBAR_OFFSET} px)`}
                   >
-                    {a.label}
+                    重置
                   </button>
-                ))}
+                )}
               </div>
             </div>
 

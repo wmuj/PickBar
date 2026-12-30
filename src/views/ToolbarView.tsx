@@ -4,7 +4,13 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { AlignLeft, Copy, GripVertical, Languages, Lightbulb, Search, Sparkles, Volume2, X } from 'lucide-react'
 import { speakText, stopSpeaking } from '../lib/speech'
-import { ALL_ACTIONS, AppConfig, SelectionPayload, applyResolvedTheme } from '../types'
+import {
+  ALL_ACTIONS,
+  AppConfig,
+  DEFAULT_ENABLED_ACTIONS,
+  SelectionPayload,
+  applyResolvedTheme
+} from '../types'
 
 const ACTION_ICON: Record<string, JSX.Element> = {
   translate: <Languages size={14} />,
@@ -58,22 +64,18 @@ export function ToolbarView() {
   }, [])
 
   const actions = useMemo(() => {
-    const enabled = config?.enabledActions ?? ['translate', 'explain', 'summarize', 'polish', 'copy']
-    const list = ALL_ACTIONS.filter((a) => enabled.includes(a.id))
-    // In editable inputs (like Doubao edit mode), prioritize Polish & Translate up front
-    if (selection?.editable) {
-      const priority = ['polish', 'translate']
-      return [...list].sort((a, b) => {
-        const pa = priority.indexOf(a.id)
-        const pb = priority.indexOf(b.id)
-        if (pa === -1 && pb === -1) return 0
-        if (pa === -1) return 1
-        if (pb === -1) return -1
-        return pa - pb
+    const enabled = config?.enabledActions ?? DEFAULT_ENABLED_ACTIONS
+    const byId = new Map(ALL_ACTIONS.map((a) => [a.id, a]))
+    const seen = new Set<string>()
+    const list = enabled
+      .map((id) => byId.get(id))
+      .filter((a): a is NonNullable<typeof a> => {
+        if (!a || seen.has(a.id)) return false
+        seen.add(a.id)
+        return true
       })
-    }
-    return list
-  }, [config, selection?.editable])
+    return list.length > 0 ? list : [ALL_ACTIONS[0]]
+  }, [config])
 
   // On macOS the native side intercepts mouse-downs on the grip synchronously
   // (see install_toolbar_drag_monitor) so the drag starts from the real event
@@ -168,7 +170,7 @@ export function ToolbarView() {
         {actions.map((act, idx) => {
           const isFeatured =
             (selection?.editable && act.id === 'polish') ||
-            (!selection?.editable && idx === 0 && act.id === 'translate')
+            (!selection?.editable && idx === 0)
           return (
             <button
               key={act.id}

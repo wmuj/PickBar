@@ -69,6 +69,18 @@ fn default_bilibili_model() -> String {
     "Index-Translate-35B-A3B".to_string()
 }
 
+pub const DEFAULT_TOOLBAR_OFFSET: i32 = 14;
+pub const TOOLBAR_OFFSET_MIN: i32 = 4;
+pub const TOOLBAR_OFFSET_MAX: i32 = 80;
+
+pub fn clamp_toolbar_offset(offset: i32) -> i32 {
+    offset.clamp(TOOLBAR_OFFSET_MIN, TOOLBAR_OFFSET_MAX)
+}
+
+fn default_toolbar_offset() -> i32 {
+    DEFAULT_TOOLBAR_OFFSET
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -90,6 +102,8 @@ pub struct AppConfig {
     pub tts_rate: i32,
     pub auto_launch: bool,
     pub enabled_actions: Vec<String>,
+    #[serde(default = "default_toolbar_offset")]
+    pub toolbar_offset: i32,
     pub excluded_apps: Vec<String>,
     pub openai: OpenAiConfig,
     #[serde(default)]
@@ -123,6 +137,7 @@ impl Default for AppConfig {
                 "polish".to_string(),
                 "copy".to_string(),
             ],
+            toolbar_offset: DEFAULT_TOOLBAR_OFFSET,
             excluded_apps: vec![
                 "keepass.exe".to_string(),
                 "keepassxc.exe".to_string(),
@@ -241,6 +256,7 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
         cfg.enabled_actions = AppConfig::default().enabled_actions;
     }
     cfg.tts_rate = crate::tts::clamp_tts_rate(cfg.tts_rate);
+    cfg.toolbar_offset = clamp_toolbar_offset(cfg.toolbar_offset);
     cfg
 }
 
@@ -304,5 +320,14 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy config should parse");
         assert_eq!(parsed.tts_rate, 0);
         assert_eq!(parsed.tts_voice, "auto");
+        assert_eq!(parsed.toolbar_offset, DEFAULT_TOOLBAR_OFFSET);
+    }
+
+    #[test]
+    fn clamps_toolbar_offset_bounds() {
+        assert_eq!(clamp_toolbar_offset(-10), TOOLBAR_OFFSET_MIN);
+        assert_eq!(clamp_toolbar_offset(14), 14);
+        assert_eq!(clamp_toolbar_offset(42), 42);
+        assert_eq!(clamp_toolbar_offset(500), TOOLBAR_OFFSET_MAX);
     }
 }

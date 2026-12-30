@@ -166,6 +166,7 @@ fn update_config(
     next.result_width = old.result_width;
     next.result_height = old.result_height;
     next.tts_rate = tts::clamp_tts_rate(next.tts_rate);
+    next.toolbar_offset = config::clamp_toolbar_offset(next.toolbar_offset);
 
     if old.auto_launch != next.auto_launch {
         let action = if next.auto_launch { "enable" } else { "disable" };
@@ -380,7 +381,17 @@ fn trigger_toolbar_action(
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
     if !already_visible {
-        windows::position_near_cursor(&app, "result", cx, cy, target_w, target_h, false, true);
+        windows::position_near_cursor(
+            &app,
+            "result",
+            cx,
+            cy,
+            target_w,
+            target_h,
+            config::DEFAULT_TOOLBAR_OFFSET as f64,
+            false,
+            true,
+        );
     }
 
     let open_payload = ResultOpenPayload {
@@ -567,7 +578,17 @@ fn submit_screen_capture(
     let request_id = Uuid::new_v4().to_string();
 
     let (target_w, target_h) = resolve_result_size(&cfg, 480.0, 420.0);
-    windows::position_near_cursor(&app, "result", anchor_x, anchor_y, target_w, target_h, false, true);
+    windows::position_near_cursor(
+        &app,
+        "result",
+        anchor_x,
+        anchor_y,
+        target_w,
+        target_h,
+        config::DEFAULT_TOOLBAR_OFFSET as f64,
+        false,
+        true,
+    );
 
     let open_payload = ResultOpenPayload {
         request_id: request_id.clone(),
@@ -1075,7 +1096,18 @@ fn present_toolbar_for_selection(app: &AppHandle, payload: SelectionPayload) {
     let height = 56.0;
 
     let _ = app.emit("toolbar:selection", &payload);
-    windows::position_near_cursor(app, "toolbar", payload.x, payload.y, width, height, true, false);
+    let toolbar_gap = config::clamp_toolbar_offset(cfg.toolbar_offset) as f64;
+    windows::position_near_cursor(
+        app,
+        "toolbar",
+        payload.x,
+        payload.y,
+        width,
+        height,
+        toolbar_gap,
+        true,
+        false,
+    );
 }
 
 fn spawn_system_theme_watcher(app: AppHandle) {
